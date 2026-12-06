@@ -1,0 +1,1031 @@
+'use strict';
+/*
+ * Educational Center System - demo API server.
+ *
+ * Layers, top to bottom (the structure the course lecture describes):
+ *   1. HTTP / router      - reads the request, picks a route, checks the role
+ *   2. Service layer      - the business rules (payments need approval, a QR
+ *                           expires, a student checks in once, and so on)
+ *   3. Data access        - lib/store.js
+ *   4. Database           - data/db.json, one JSON document with tables
+ *
+ * Run it with:  node server.js
+ * Nothing to install: the only dependencies are Node's own modules.
+ */
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+const store = require('./lib/store');
+const auth = require('./lib/auth');
+const qr = require('./lib/qr');
+const { REQUIREMENTS, SCREENS } = require('./lib/traceability');
+
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const MAX_BODY_BYTES = 1024 * 512;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+class HttpError extends Error {
+  constructor(status, message, extra = {}) {
+    super(message);
+    this.status = status;
+    this.extra = extra;
+  }
+}
+
+function fail(status, message, extra) {
+  throw new HttpError(status, message, extra);
+}
+
+function pad(n) {
+  return String(n).padStart(2, '0');
+}
+
+function todayStr(date = new Date()) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function monthStr(date = new Date()) {
+  return todayStr(date).slice(0, 7);
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new HttpError(400, 'Request body is too large.'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      const text = Buffer.concat(chunks).toString('utf8');
+      try {
+        const parsed = JSON.parse(text);
+        resolve(parsed && typeof parsed === 'object' ? parsed : {});
+      } catch {
+        reject(new HttpError(400, 'Request body must be valid JSON.'));
+      }
+    });
+    req.on('error', () => reject(new HttpError(400, 'Could not read the request body.')));
+  });
+}
+
+function sendJson(res, status, payload) {
+  const body = payload === undefined ? '' : JSON.stringify(payload, null, 2);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  });
+  res.end(body);
+}
+
+function sendEmpty(res, status) {
+  res.writeHead(status, {
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end();
+}
+
+// ---------------------------------------------------------------------------
+// Service layer: business rules
+// ---------------------------------------------------------------------------
+
+// BR: the fee for a course is due once a month. What a student still owes is the
+// course fee minus everything the manager approved this month.
+function feePosition(student, month = monthStr()) {
+  const course = store.byId('courses', student.courseId);
+  const fee = course ? course.feeEGP : 0;
+  const approved = store
+    .where('payments', (p) => p.studentId === student.id && p.month === month && p.status === 'approved')
+    .reduce((sum, p) => sum + p.amountEGP, 0);
+  const pending = store
+    .where('payments', (p) => p.studentId === student.id && p.month === month && p.status === 'pending')
+    .reduce((sum, p) => sum + p.amountEGP, 0);
+  const outstanding = Math.max(0, fee - approved);
+  let status = 'unpaid';
+  if (outstanding === 0) status = 'paid';
+  else if (approved > 0) status = 'partial';
+  return { feeEGP: fee, paidEGP: approved, pendingEGP: pending, outstandingEGP: outstanding, status };
+}
+
+function studentView(student, month = monthStr()) {
+  const course = store.byId('courses', student.courseId);
+  const position = feePosition(student, month);
+  return {
+    id: student.id,
+    code: student.code,
+    name: student.name,
+    grade: student.grade,
+    phone: student.phone,
+    email: student.email,
+    parentName: student.parentName,
+    parentPhone: student.parentPhone,
+    parentEmail: student.parentEmail,
+    courseId: student.courseId,
+    courseName: course ? course.name : '',
+    enrolledAt: student.enrolledAt,
+    active: student.active,
+    ...position,
+  };
+}
+
+function userName(id) {
+  const user = store.byId('users', id);
+  return user ? user.name : 'system';
+}
+
+function publicUser(user) {
+  return { id: user.id, name: user.name, email: user.email, role: user.role };
+}
+
+// BR: every significant action is stored with the user and the time.
+function audit(actorId, action, entity, entityId, detail) {
+  store.insert('audit', {
+    id: store.nextId('audit', 'LOG'),
+    action,
+    entity,
+    entityId,
+    actorId: actorId || 'system',
+    at: nowIso(),
+    detail,
+  });
+}
+
+function sessionQrState(session) {
+  if (session.status !== 'open') return 'closed';
+  if (!session.qrToken) return 'none';
+  if (session.qrExpiresAt && new Date(session.qrExpiresAt).getTime() < Date.now()) return 'expired';
+  return 'active';
+}
+
+function sessionView(session) {
+  const course = store.byId('courses', session.courseId);
+  const enrolled = store.where('students', (s) => s.courseId === session.courseId && s.active).length;
+  const present = store.where('attendance', (a) => a.sessionId === session.id).length;
+  return {
+    id: session.id,
+    courseId: session.courseId,
+    courseName: course ? course.name : '',
+    subject: course ? course.subject : '',
+    teacherName: course ? userName(course.teacherId) : '',
+    room: session.room,
+    date: session.date,
+    startTime: session.startTime,
+    durationMinutes: session.durationMinutes,
+    topic: session.topic,
+    status: session.status,
+    enrolled,
+    present,
+    qrState: sessionQrState(session),
+    qrIssuedAt: session.qrIssuedAt || null,
+    qrExpiresAt: session.qrExpiresAt || null,
+  };
+}
+
+function attendanceRows(sessionId) {
+  return store
+    .where('attendance', (a) => a.sessionId === sessionId)
+    .sort((a, b) => new Date(a.checkedInAt) - new Date(b.checkedInAt))
+    .map((a) => {
+      const student = store.byId('students', a.studentId);
+      return {
+        id: a.id,
+        studentId: a.studentId,
+        studentCode: student ? student.code : '',
+        studentName: student ? student.name : '(removed)',
+        checkedInAt: a.checkedInAt,
+        method: a.method,
+        feeWarning: a.feeWarning,
+        recordedBy: userName(a.recordedBy),
+      };
+    });
+}
+
+function lastSevenDays() {
+  const days = [];
+  const now = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    days.push(todayStr(day));
+  }
+  return days;
+}
+
+function dashboard(user) {
+  const month = monthStr();
+  const teacherCourses = user.role === 'teacher'
+    ? store.where('courses', (c) => c.teacherId === user.id).map((c) => c.id)
+    : null;
+
+  const students = store.where('students', (s) => s.active &&
+    (!teacherCourses || teacherCourses.includes(s.courseId)));
+
+  const todaySessions = store.where('sessions', (s) => s.date === todayStr() &&
+    (!teacherCourses || teacherCourses.includes(s.courseId)));
+
+  const todaySessionIds = new Set(todaySessions.map((s) => s.id));
+  const presentToday = store.where('attendance', (a) => todaySessionIds.has(a.sessionId)).length;
+  const expectedToday = todaySessions.reduce((sum, s) => sum +
+    store.where('students', (st) => st.courseId === s.courseId && st.active).length, 0);
+
+  const positions = students.map((s) => studentView(s, month));
+  const collected = store
+    .where('payments', (p) => p.month === month && p.status === 'approved' &&
+      (!teacherCourses || teacherCourses.includes(p.courseId)))
+    .reduce((sum, p) => sum + p.amountEGP, 0);
+  const outstanding = positions.reduce((sum, s) => sum + s.outstandingEGP, 0);
+  const pendingApprovals = store.where('payments', (p) => p.status === 'pending').length;
+
+  const trend = lastSevenDays().map((day) => {
+    const ids = new Set(store
+      .where('sessions', (s) => s.date === day && (!teacherCourses || teacherCourses.includes(s.courseId)))
+      .map((s) => s.id));
+    return {
+      date: day,
+      present: store.where('attendance', (a) => ids.has(a.sessionId)).length,
+    };
+  });
+
+  const byCourse = store.all('courses')
+    .filter((c) => !teacherCourses || teacherCourses.includes(c.id))
+    .map((c) => ({
+      courseId: c.id,
+      name: c.name,
+      students: store.where('students', (s) => s.courseId === c.id && s.active).length,
+      feeEGP: c.feeEGP,
+    }));
+
+  const recent = store.all('audit')
+    .filter((entry) => !String(entry.action).startsWith('auth.'))
+    .slice()
+    .sort((a, b) => new Date(b.at) - new Date(a.at))
+    .slice(0, 8)
+    .map((entry) => ({
+      id: entry.id,
+      action: entry.action,
+      detail: entry.detail,
+      actor: userName(entry.actorId),
+      at: entry.at,
+    }));
+
+  return {
+    role: user.role,
+    generatedAt: nowIso(),
+    month,
+    cards: {
+      students: students.length,
+      sessionsToday: todaySessions.length,
+      presentToday,
+      expectedToday,
+      attendanceRateToday: expectedToday ? Math.round((presentToday / expectedToday) * 100) : 0,
+      collectedEGP: collected,
+      outstandingEGP: outstanding,
+      pendingApprovals,
+      unpaidStudents: positions.filter((p) => p.status !== 'paid').length,
+    },
+    trend,
+    byCourse,
+    recent,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Route table
+// Each route carries the metadata the traceability page shows, so the
+// documentation and the code cannot drift apart.
+// ---------------------------------------------------------------------------
+const routes = [];
+
+function route(method, pattern, meta, handler) {
+  const keys = [];
+  const regex = new RegExp(`^${pattern.replace(/:[A-Za-z]+/g, (match) => {
+    keys.push(match.slice(1));
+    return '([^/]+)';
+  })}$`);
+  routes.push({ method, pattern, regex, keys, handler, ...meta });
+}
+
+// --- Authentication -------------------------------------------------------
+
+route('POST', '/api/auth/login', {
+  roles: 'public',
+  summary: 'Sign in with a role, an email and a password',
+  screen: 'Login',
+  requirements: ['R1'],
+  codes: '200 OK, 400 Bad Request, 401 Unauthorized',
+}, async (ctx) => {
+  const { email, password, role } = ctx.body;
+  if (!email || !password || !role) {
+    fail(400, 'Role, email and password are required.', { fields: ['role', 'email', 'password'] });
+  }
+  const user = store.find('users', (u) => String(u.email).toLowerCase() === String(email).trim().toLowerCase());
+  // One message for every failure: wrong email, wrong password or wrong role.
+  if (!user || !user.active || user.role !== role || !auth.verifyPassword(password, user.passwordHash)) {
+    fail(401, 'Invalid email or password.');
+  }
+  const token = auth.createToken({ sub: user.id, role: user.role, name: user.name });
+  audit(user.id, 'auth.login', 'users', user.id, `${user.name} signed in as ${user.role}`);
+  return { status: 200, body: { token, user: publicUser(user) } };
+});
+
+route('POST', '/api/auth/logout', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'End the session',
+  screen: 'All screens',
+  requirements: ['R3'],
+  codes: '204 No Content, 401 Unauthorized',
+}, async (ctx) => {
+  audit(ctx.user.id, 'auth.logout', 'users', ctx.user.id, `${ctx.user.name} signed out`);
+  return { status: 204 };
+});
+
+route('GET', '/api/auth/me', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'The signed-in user and role',
+  screen: 'All screens',
+  requirements: ['R2'],
+  codes: '200 OK, 401 Unauthorized',
+}, async (ctx) => ({ status: 200, body: { user: publicUser(store.byId('users', ctx.user.id)) } }));
+
+// --- Students -------------------------------------------------------------
+
+route('GET', '/api/students', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'List students with course and fee position',
+  screen: 'Students',
+  requirements: ['R6', 'R15'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async () => ({
+  status: 200,
+  body: { students: store.where('students', (s) => s.active).map((s) => studentView(s)) },
+}));
+
+route('POST', '/api/students', {
+  roles: ['manager', 'secretary'],
+  summary: 'Register a new student',
+  screen: 'Students',
+  requirements: ['R4'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden',
+}, async (ctx) => {
+  const body = ctx.body;
+  const required = ['name', 'grade', 'phone', 'parentName', 'parentPhone', 'email', 'courseId'];
+  const missing = required.filter((field) => !String(body[field] || '').trim());
+  if (missing.length) {
+    fail(400, `Missing required field${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}.`, { fields: missing });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(body.email))) {
+    fail(400, 'The student email is not a valid email address.', { fields: ['email'] });
+  }
+  const course = store.byId('courses', body.courseId);
+  if (!course) fail(400, 'The selected course does not exist.', { fields: ['courseId'] });
+
+  const student = store.insert('students', {
+    id: store.nextId('students', 'STU'),
+    code: `S-${1001 + store.all('students').length}`,
+    name: String(body.name).trim(),
+    grade: String(body.grade).trim(),
+    phone: String(body.phone).trim(),
+    email: String(body.email).trim(),
+    parentName: String(body.parentName).trim(),
+    parentPhone: String(body.parentPhone).trim(),
+    parentEmail: String(body.parentEmail || '').trim(),
+    courseId: course.id,
+    enrolledAt: nowIso(),
+    active: true,
+  });
+  audit(ctx.user.id, 'student.created', 'students', student.id, `${student.name} registered in ${course.name}`);
+  return { status: 201, body: { student: studentView(student) } };
+});
+
+route('PUT', '/api/students/:id', {
+  roles: ['manager', 'secretary'],
+  summary: 'Update a student record',
+  screen: 'Students',
+  requirements: ['R5'],
+  codes: '200 OK, 400 Bad Request, 404 Not Found',
+}, async (ctx) => {
+  const student = store.byId('students', ctx.params.id);
+  if (!student) fail(404, 'Student not found.');
+  const allowed = ['name', 'grade', 'phone', 'email', 'parentName', 'parentPhone', 'parentEmail', 'courseId'];
+  const patch = {};
+  for (const key of allowed) {
+    if (ctx.body[key] !== undefined) patch[key] = String(ctx.body[key]).trim();
+  }
+  if (patch.courseId && !store.byId('courses', patch.courseId)) {
+    fail(400, 'The selected course does not exist.', { fields: ['courseId'] });
+  }
+  if (patch.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(patch.email)) {
+    fail(400, 'The student email is not a valid email address.', { fields: ['email'] });
+  }
+  const updated = store.update('students', student.id, patch);
+  audit(ctx.user.id, 'student.updated', 'students', student.id, `${updated.name} record updated`);
+  return { status: 200, body: { student: studentView(updated) } };
+});
+
+route('DELETE', '/api/students/:id', {
+  roles: ['manager'],
+  summary: 'Remove a student and their records',
+  screen: 'Students',
+  requirements: ['R5'],
+  codes: '204 No Content, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const student = store.byId('students', ctx.params.id);
+  if (!student) fail(404, 'Student not found.');
+  for (const row of store.where('attendance', (a) => a.studentId === student.id)) store.remove('attendance', row.id);
+  for (const row of store.where('payments', (p) => p.studentId === student.id)) store.remove('payments', row.id);
+  store.remove('students', student.id);
+  audit(ctx.user.id, 'student.removed', 'students', student.id, `${student.name} removed with their records`);
+  return { status: 204 };
+});
+
+// --- Courses --------------------------------------------------------------
+
+route('GET', '/api/courses', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'List courses with teacher, room, fee and enrolment',
+  screen: 'Dashboard',
+  requirements: ['R7'],
+  codes: '200 OK, 401 Unauthorized',
+}, async () => ({
+  status: 200,
+  body: {
+    courses: store.all('courses').map((c) => ({
+      ...c,
+      teacherName: userName(c.teacherId),
+      students: store.where('students', (s) => s.courseId === c.id && s.active).length,
+    })),
+  },
+}));
+
+// --- Sessions and QR attendance ------------------------------------------
+
+route('GET', '/api/sessions', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Class sessions, newest first, optionally for one date',
+  screen: 'Attendance',
+  requirements: ['R24', 'R13'],
+  codes: '200 OK, 401 Unauthorized',
+}, async (ctx) => {
+  const date = ctx.query.get('date');
+  const sessions = store.all('sessions')
+    .filter((s) => !date || s.date === date)
+    .slice()
+    .sort((a, b) => `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`))
+    .map(sessionView);
+  return { status: 200, body: { sessions, today: todayStr() } };
+});
+
+route('POST', '/api/sessions', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Create a class session',
+  screen: 'Attendance',
+  requirements: ['R24'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden',
+}, async (ctx) => {
+  const { courseId, date, startTime, durationMinutes, room, topic } = ctx.body;
+  const course = store.byId('courses', courseId);
+  if (!course) fail(400, 'The selected course does not exist.', { fields: ['courseId'] });
+  if (ctx.user.role === 'teacher' && course.teacherId !== ctx.user.id) {
+    fail(403, 'A teacher can only open sessions for their own courses.');
+  }
+  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) fail(400, 'A date in YYYY-MM-DD form is required.', { fields: ['date'] });
+  if (!startTime || !/^\d{2}:\d{2}$/.test(String(startTime))) fail(400, 'A start time in HH:MM form is required.', { fields: ['startTime'] });
+
+  const session = store.insert('sessions', {
+    id: store.nextId('sessions', 'SES'),
+    courseId: course.id,
+    date: String(date),
+    startTime: String(startTime),
+    durationMinutes: Number(durationMinutes) || 120,
+    room: String(room || course.room),
+    topic: String(topic || ''),
+    status: 'open',
+    createdBy: ctx.user.id,
+    createdAt: nowIso(),
+    qrToken: null,
+    qrIssuedAt: null,
+    qrExpiresAt: null,
+  });
+  audit(ctx.user.id, 'session.created', 'sessions', session.id, `${course.name} session on ${session.date} ${session.startTime}`);
+  return { status: 201, body: { session: sessionView(session) } };
+});
+
+route('GET', '/api/sessions/:id/qr', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'The QR code a session is showing right now',
+  screen: 'Attendance',
+  requirements: ['R8'],
+  codes: '200 OK, 404 Not Found',
+}, async (ctx) => {
+  const session = store.byId('sessions', ctx.params.id);
+  if (!session) fail(404, 'Session not found.');
+  if (session.status !== 'open' || !session.qrToken || sessionQrState(session) !== 'active') {
+    fail(404, 'This session has no active QR code.');
+  }
+  const checkInUrl = `${ctx.origin}/checkin.html?t=${session.qrToken}`;
+  const { svg } = qr.toSvg(checkInUrl, { scale: 8, quietZone: 4 });
+  return {
+    status: 200,
+    body: {
+      session: sessionView(session),
+      token: session.qrToken,
+      checkInUrl,
+      expiresAt: session.qrExpiresAt,
+      qrSvg: svg,
+    },
+  };
+});
+
+route('POST', '/api/sessions/:id/qr', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Generate a fresh QR code for one session',
+  screen: 'Attendance',
+  requirements: ['R8', 'R10'],
+  codes: '200 OK, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const session = store.byId('sessions', ctx.params.id);
+  if (!session) fail(404, 'Session not found.');
+  if (session.status !== 'open') fail(409, 'This session is closed. Open a new session to take attendance.');
+  const course = store.byId('courses', session.courseId);
+  if (ctx.user.role === 'teacher' && course.teacherId !== ctx.user.id) {
+    fail(403, 'A teacher can only take attendance for their own courses.');
+  }
+
+  const token = require('crypto').randomBytes(12).toString('hex');
+  // The code lives for the length of the class, and closing the session kills it.
+  const expiresAt = new Date(Date.now() + (session.durationMinutes || 120) * 60 * 1000).toISOString();
+  store.update('sessions', session.id, { qrToken: token, qrIssuedAt: nowIso(), qrExpiresAt: expiresAt });
+
+  const checkInUrl = `${ctx.origin}/checkin.html?t=${token}`;
+  const { svg } = qr.toSvg(checkInUrl, { scale: 8, quietZone: 4 });
+  audit(ctx.user.id, 'session.qr', 'sessions', session.id, `QR code generated for ${course.name}`);
+  return {
+    status: 200,
+    body: {
+      session: sessionView(store.byId('sessions', session.id)),
+      token,
+      checkInUrl,
+      expiresAt,
+      qrSvg: svg,
+    },
+  };
+});
+
+route('POST', '/api/sessions/:id/close', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Close a session, which invalidates its QR code',
+  screen: 'Attendance',
+  requirements: ['R10'],
+  codes: '200 OK, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const session = store.byId('sessions', ctx.params.id);
+  if (!session) fail(404, 'Session not found.');
+  if (session.status === 'closed') fail(409, 'This session is already closed.');
+  const updated = store.update('sessions', session.id, { status: 'closed', closedAt: nowIso() });
+  audit(ctx.user.id, 'session.closed', 'sessions', session.id, `Session ${session.id} closed, QR code invalidated`);
+  return { status: 200, body: { session: sessionView(updated) } };
+});
+
+route('GET', '/api/sessions/:id/attendance', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Who is present in a session',
+  screen: 'Attendance',
+  requirements: ['R13', 'R12'],
+  codes: '200 OK, 404 Not Found',
+}, async (ctx) => {
+  const session = store.byId('sessions', ctx.params.id);
+  if (!session) fail(404, 'Session not found.');
+  return { status: 200, body: { session: sessionView(session), attendance: attendanceRows(session.id) } };
+});
+
+// --- The student's phone: no login, the QR token is the credential -------
+
+route('GET', '/api/public/session/:token', {
+  roles: 'public',
+  summary: 'Session details and the class list for the check-in page',
+  screen: 'Check-in page (mobile)',
+  requirements: ['R9', 'R10'],
+  codes: '200 OK, 404 Not Found, 410 Gone',
+}, async (ctx) => {
+  const session = store.find('sessions', (s) => s.qrToken === ctx.params.token);
+  if (!session) fail(404, 'This QR code is not recognised.');
+  if (session.status !== 'open') fail(410, 'This class has ended, so the QR code no longer works.');
+  if (session.qrExpiresAt && new Date(session.qrExpiresAt).getTime() < Date.now()) {
+    fail(410, 'This QR code has expired. Ask the teacher for the new one.');
+  }
+  const course = store.byId('courses', session.courseId);
+  return {
+    status: 200,
+    body: {
+      session: sessionView(session),
+      course: { id: course.id, name: course.name, subject: course.subject, room: session.room },
+      students: store
+        .where('students', (s) => s.courseId === session.courseId && s.active)
+        .map((s) => ({ code: s.code, name: s.name, grade: s.grade }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+      alreadyCheckedIn: attendanceRows(session.id).map((row) => row.studentCode),
+    },
+  };
+});
+
+route('POST', '/api/attendance/checkin', {
+  roles: 'public',
+  summary: 'Record one student\'s attendance from the QR code',
+  screen: 'Check-in page (mobile)',
+  requirements: ['R9', 'R10', 'R11', 'R12', 'R17'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict, 410 Gone',
+}, async (ctx) => {
+  const { token, studentCode } = ctx.body;
+  if (!token || !studentCode) fail(400, 'The QR token and the student code are both required.');
+
+  const session = store.find('sessions', (s) => s.qrToken === String(token));
+  if (!session) fail(404, 'This QR code is not recognised.');
+  if (session.status !== 'open') fail(410, 'This class has ended, so the QR code no longer works.');
+  if (session.qrExpiresAt && new Date(session.qrExpiresAt).getTime() < Date.now()) {
+    fail(410, 'This QR code has expired. Ask the teacher for the new one.');
+  }
+
+  const student = store.find('students', (s) => s.code.toLowerCase() === String(studentCode).trim().toLowerCase() && s.active);
+  if (!student) fail(404, 'That student code was not found.');
+
+  // BR: a student can only attend a class they are enrolled in.
+  if (student.courseId !== session.courseId) {
+    fail(403, 'You are not enrolled in this course.');
+  }
+
+  // BR: one check-in per student per session.
+  const existing = store.find('attendance', (a) => a.sessionId === session.id && a.studentId === student.id);
+  if (existing) {
+    fail(409, 'You already checked in for this class.', { checkedInAt: existing.checkedInAt });
+  }
+
+  // BR: unpaid fees do not stop the student entering, but the record is flagged.
+  const position = feePosition(student);
+  const feeWarning = position.outstandingEGP > 0;
+
+  const record = store.insert('attendance', {
+    id: store.nextId('attendance', 'ATT'),
+    sessionId: session.id,
+    studentId: student.id,
+    checkedInAt: nowIso(),
+    method: 'qr',
+    recordedBy: 'self',
+    feeWarning,
+  });
+  audit(student.id, 'attendance.checkin', 'attendance', record.id,
+    `${student.name} checked in to ${session.id}${feeWarning ? ' (fees outstanding)' : ''}`);
+
+  return {
+    status: 201,
+    body: {
+      attendance: {
+        id: record.id,
+        studentName: student.name,
+        studentCode: student.code,
+        checkedInAt: record.checkedInAt,
+        sessionId: session.id,
+      },
+      feeWarning,
+      feeMessage: feeWarning
+        ? `You still owe ${position.outstandingEGP} EGP for this month. Attendance is recorded; please pass by the secretary.`
+        : null,
+      present: attendanceRows(session.id).length,
+    },
+  };
+});
+
+// --- Payments -------------------------------------------------------------
+
+route('GET', '/api/payments', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Payment records, newest first',
+  screen: 'Payments',
+  requirements: ['R14', 'R17'],
+  codes: '200 OK, 401 Unauthorized',
+}, async (ctx) => {
+  const month = ctx.query.get('month') || monthStr();
+  const payments = store.where('payments', (p) => !month || p.month === month)
+    .slice()
+    .sort((a, b) => new Date(b.paidAt) - new Date(a.paidAt))
+    .map((p) => {
+      const student = store.byId('students', p.studentId);
+      const course = store.byId('courses', p.courseId);
+      return {
+        id: p.id,
+        studentId: p.studentId,
+        studentName: student ? student.name : '(removed)',
+        studentCode: student ? student.code : '',
+        courseName: course ? course.name : '',
+        amountEGP: p.amountEGP,
+        purpose: p.purpose,
+        method: p.method,
+        status: p.status,
+        month: p.month,
+        paidAt: p.paidAt,
+        recordedBy: userName(p.recordedBy),
+        approvedBy: p.approvedBy ? userName(p.approvedBy) : null,
+        approvedAt: p.approvedAt || null,
+        note: p.note || '',
+      };
+    });
+  return { status: 200, body: { month, payments } };
+});
+
+route('POST', '/api/payments', {
+  roles: ['manager', 'secretary'],
+  summary: 'Record a payment (waiting for the manager\'s approval)',
+  screen: 'Payments',
+  requirements: ['R14', 'R16'],
+  codes: '201 Created, 400 Bad Request, 404 Not Found',
+}, async (ctx) => {
+  const { studentId, amountEGP, purpose, method, note } = ctx.body;
+  const student = store.byId('students', studentId);
+  if (!student || !student.active) fail(404, 'Student not found.');
+  const amount = Number(amountEGP);
+  if (!Number.isFinite(amount) || amount <= 0) fail(400, 'The amount must be a number greater than zero.', { fields: ['amountEGP'] });
+  const purposes = ['subscription', 'lesson', 'test'];
+  if (!purposes.includes(purpose)) fail(400, `The purpose must be one of: ${purposes.join(', ')}.`, { fields: ['purpose'] });
+  const methods = ['cash', 'card', 'transfer'];
+  if (method && !methods.includes(method)) fail(400, `The method must be one of: ${methods.join(', ')}.`, { fields: ['method'] });
+
+  const payment = store.insert('payments', {
+    id: store.nextId('payments', 'PAY'),
+    studentId: student.id,
+    courseId: student.courseId,
+    amountEGP: amount,
+    purpose,
+    method: method || 'cash',
+    status: 'pending',
+    month: monthStr(),
+    paidAt: nowIso(),
+    recordedBy: ctx.user.id,
+    note: String(note || ''),
+    createdAt: nowIso(),
+  });
+  audit(ctx.user.id, 'payment.recorded', 'payments', payment.id,
+    `${amount} EGP ${purpose} recorded for ${student.name}`);
+  return {
+    status: 201,
+    body: { payment: { id: payment.id, status: payment.status, amountEGP: payment.amountEGP }, student: studentView(student) },
+  };
+});
+
+route('POST', '/api/payments/:id/approve', {
+  roles: ['manager'],
+  summary: 'Approve a payment (manager only)',
+  screen: 'Payments',
+  requirements: ['R16', 'R17'],
+  codes: '200 OK, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const payment = store.byId('payments', ctx.params.id);
+  if (!payment) fail(404, 'Payment not found.');
+  if (payment.status === 'approved') fail(409, 'This payment is already approved.');
+  const updated = store.update('payments', payment.id, {
+    status: 'approved',
+    approvedBy: ctx.user.id,
+    approvedAt: nowIso(),
+  });
+  const student = store.byId('students', payment.studentId);
+  audit(ctx.user.id, 'payment.approved', 'payments', payment.id,
+    `${payment.amountEGP} EGP approved for ${student ? student.name : payment.studentId}`);
+  return { status: 200, body: { payment: { id: updated.id, status: updated.status, approvedAt: updated.approvedAt } } };
+});
+
+route('GET', '/api/payments/status', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Paid, partial or unpaid for every student this month',
+  screen: 'Payments',
+  requirements: ['R15'],
+  codes: '200 OK, 401 Unauthorized',
+}, async (ctx) => {
+  const month = ctx.query.get('month') || monthStr();
+  const rows = store.where('students', (s) => s.active)
+    .map((s) => studentView(s, month))
+    .sort((a, b) => b.outstandingEGP - a.outstandingEGP);
+  return {
+    status: 200,
+    body: {
+      month,
+      summary: {
+        paid: rows.filter((r) => r.status === 'paid').length,
+        partial: rows.filter((r) => r.status === 'partial').length,
+        unpaid: rows.filter((r) => r.status === 'unpaid').length,
+        outstandingEGP: rows.reduce((sum, r) => sum + r.outstandingEGP, 0),
+      },
+      students: rows,
+    },
+  };
+});
+
+// --- Reports and metadata -------------------------------------------------
+
+route('GET', '/api/dashboard', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Counts, money and recent activity for the dashboard',
+  screen: 'Dashboard',
+  requirements: ['R18', 'R19', 'R17'],
+  codes: '200 OK, 401 Unauthorized',
+}, async (ctx) => ({ status: 200, body: dashboard(ctx.user) }));
+
+route('GET', '/api/meta/traceability', {
+  roles: 'public',
+  summary: 'Requirements mapped to endpoints and screens',
+  screen: 'Traceability',
+  requirements: ['R1', 'R18'],
+  codes: '200 OK',
+}, async () => ({
+  status: 200,
+  body: {
+    generatedAt: nowIso(),
+    requirements: REQUIREMENTS,
+    screens: SCREENS,
+    routes: routes
+      .filter((r) => r.pattern.startsWith('/api/'))
+      .map((r) => ({
+        method: r.method,
+        path: r.pattern,
+        roles: r.roles === 'public' ? ['public'] : r.roles,
+        summary: r.summary,
+        screen: r.screen,
+        requirements: r.requirements,
+        codes: r.codes,
+      }))
+      .sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method)),
+  },
+}));
+
+route('GET', '/api/meta/backups', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Daily database backups on disk',
+  screen: 'Traceability',
+  requirements: ['R22'],
+  codes: '200 OK',
+}, async () => {
+  const dir = path.join(__dirname, 'data', 'backups');
+  const files = fs.existsSync(dir)
+    ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort().reverse().map((f) => ({
+      file: f,
+      bytes: fs.statSync(path.join(dir, f)).size,
+      createdAt: fs.statSync(path.join(dir, f)).mtime.toISOString(),
+    }))
+    : [];
+  return { status: 200, body: { backups: files } };
+});
+
+// ---------------------------------------------------------------------------
+// HTTP layer: static files, routing, error handling
+// ---------------------------------------------------------------------------
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+function serveStatic(req, res, pathname) {
+  const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.replace(/^\/+/, ''));
+  const target = path.join(PUBLIC_DIR, relative);
+  if (!target.startsWith(PUBLIC_DIR)) {
+    sendJson(res, 403, { error: 'Forbidden' });
+    return;
+  }
+  fs.readFile(target, (err, data) => {
+    if (err) {
+      if (pathname !== '/' && !path.extname(pathname)) {
+        // Unknown page without an extension: hand back the app shell.
+        fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (err2, html) => {
+          if (err2) return sendJson(res, 404, { error: 'Not found' });
+          res.writeHead(200, { 'Content-Type': MIME['.html'] });
+          res.end(html);
+        });
+        return;
+      }
+      return sendJson(res, 404, { error: 'Not found' });
+    }
+    const type = MIME[path.extname(target).toLowerCase()] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+    res.end(data);
+  });
+}
+
+function authenticate(req) {
+  const header = req.headers.authorization || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  const payload = auth.readToken(match[1]);
+  if (!payload) return null;
+  const user = store.byId('users', payload.sub);
+  if (!user || !user.active) return null;
+  return user;
+}
+
+const server = http.createServer(async (req, res) => {
+  const requestUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+
+  if (req.method === 'OPTIONS') return sendEmpty(res, 204);
+
+  if (!requestUrl.pathname.startsWith('/api/')) {
+    return serveStatic(req, res, requestUrl.pathname);
+  }
+
+  const candidates = routes.filter((r) => r.method === req.method && r.regex.test(requestUrl.pathname));
+  if (!candidates.length) {
+    // Distinguish "no such endpoint" from "wrong method on a real endpoint".
+    const samePath = routes.filter((r) => r.regex.test(requestUrl.pathname));
+    if (samePath.length) {
+      return sendJson(res, 405, {
+        error: `Method ${req.method} is not allowed on ${requestUrl.pathname}.`,
+        allowed: [...new Set(samePath.map((r) => r.method))],
+      });
+    }
+    return sendJson(res, 404, { error: `No endpoint for ${req.method} ${requestUrl.pathname}.` });
+  }
+
+  const matched = candidates[0];
+  const rawParams = matched.regex.exec(requestUrl.pathname).slice(1);
+  const params = {};
+  matched.keys.forEach((key, index) => { params[key] = rawParams[index]; });
+
+  try {
+    let user = null;
+    if (matched.roles !== 'public') {
+      user = authenticate(req);
+      // 401: we do not know who you are.
+      if (!user) {
+        return sendJson(res, 401, { error: 'Sign in first. Your session is missing or has expired.' });
+      }
+      // 403: we know who you are, but this is not your screen.
+      if (!matched.roles.includes(user.role)) {
+        return sendJson(res, 403, { error: `A ${user.role} cannot use this action.` });
+      }
+    }
+
+    const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readJsonBody(req) : {};
+    const origin = `http://${req.headers.host || `localhost:${PORT}`}`;
+    const result = await matched.handler({ req, res, params, query: requestUrl.searchParams, body, user, origin });
+
+    if (result.status === 204) return sendEmpty(res, 204);
+    return sendJson(res, result.status, result.body);
+  } catch (error) {
+    if (error instanceof HttpError) {
+      return sendJson(res, error.status, { error: error.message, ...error.extra });
+    }
+    console.error('Unexpected error:', error);
+    return sendJson(res, 500, { error: 'Unexpected server error.' });
+  }
+});
+
+function localAddresses() {
+  const addresses = [];
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const entry of list || []) {
+      if (entry.family === 'IPv4' && !entry.internal) addresses.push(entry.address);
+    }
+  }
+  return addresses;
+}
+
+const { created, backup } = store.init();
+
+server.listen(PORT, () => {
+  console.log('');
+  console.log('  Educational Center System');
+  console.log('  -------------------------');
+  console.log(`  Open:      http://localhost:${PORT}`);
+  for (const address of localAddresses()) {
+    console.log(`  On a phone: http://${address}:${PORT}   (same Wi-Fi, no internet needed)`);
+  }
+  console.log('');
+  console.log('  Accounts:');
+  console.log('    manager@center.test   / manager123');
+  console.log('    secretary@center.test / secretary123');
+  console.log('    teacher@center.test   / teacher123');
+  console.log('');
+  if (created) console.log('  First run: the database was created with demo data.');
+  if (backup) console.log(`  Daily backup written: data/backups/${backup}`);
+  console.log('  Press Ctrl+C to stop.');
+  console.log('');
+});

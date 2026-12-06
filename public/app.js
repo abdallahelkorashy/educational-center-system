@@ -1,0 +1,1015 @@
+'use strict';
+/* Educational Center System - frontend.
+ *
+ * One page, hash routing, no framework and no build step: the browser loads
+ * this file and talks to the API with fetch(). Every screen here maps to an
+ * endpoint listed on the Traceability page.
+ */
+
+const state = {
+  token: null,
+  user: null,
+  role: 'manager',
+  courses: [],
+  pollTimer: null,
+  selectedSessionId: null,
+};
+
+const DEMO = {
+  manager: { email: 'manager@center.test', password: 'manager123' },
+  secretary: { email: 'secretary@center.test', password: 'secretary123' },
+  teacher: { email: 'teacher@center.test', password: 'teacher123' },
+};
+
+const NAV_BY_ROLE = {
+  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
+  secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
+  teacher: ['#/dashboard', '#/students', '#/attendance', '#/traceability'],
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+function esc(value) {
+  return String(value === undefined || value === null ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+}
+
+function fmtDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return `${d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })} ${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+function fmtDay(dateStr) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  return d.toLocaleDateString('en-GB', { weekday: 'short' });
+}
+
+function fmtDayFull(dateStr) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+function fmtEGP(value) {
+  return `${Number(value || 0).toLocaleString('en-US')} EGP`;
+}
+
+function feeBadge(status) {
+  if (status === 'paid') return '<span class="badge green">Paid</span>';
+  if (status === 'partial') return '<span class="badge amber">Partial</span>';
+  return '<span class="badge red">Unpaid</span>';
+}
+
+function toast(message, kind = '') {
+  const node = document.createElement('div');
+  node.className = `toast ${kind}`;
+  node.textContent = message;
+  $('#toast-root').appendChild(node);
+  setTimeout(() => node.remove(), 4200);
+}
+
+// ---------------------------------------------------------------------------
+// API client
+// ---------------------------------------------------------------------------
+async function api(path, options = {}) {
+  const headers = {};
+  if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+  const response = await fetch(path, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+  });
+  if (response.status === 204) return null;
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error((payload && payload.error) || `Request failed with status ${response.status}`);
+    error.status = response.status;
+    error.payload = payload;
+    if (response.status === 401 && state.token) {
+      signOut(true);
+    }
+    throw error;
+  }
+  return payload;
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+function showApp() {
+  $('#login-screen').classList.add('hidden');
+  $('#app-shell').classList.remove('hidden');
+  $('#user-name').textContent = state.user.name;
+  $('#user-role').textContent = state.user.role;
+  $('#user-avatar').textContent = state.user.name.split(' ').map((p) => p[0]).join('').slice(0, 2).toUpperCase();
+  $('#role-badge').textContent = state.user.role;
+  const allowed = NAV_BY_ROLE[state.user.role] || [];
+  $$('.nav-item').forEach((item) => {
+    item.classList.toggle('hidden', !allowed.includes(item.dataset.route));
+  });
+}
+
+function showLogin() {
+  $('#app-shell').classList.add('hidden');
+  $('#login-screen').classList.remove('hidden');
+}
+
+function signOut(silent = false) {
+  if (state.token && !silent) {
+    api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+  }
+  state.token = null;
+  state.user = null;
+  localStorage.removeItem('ecs.token');
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = null;
+  showLogin();
+  if (!silent) toast('Signed out.');
+}
+
+async function doLogin(event) {
+  event.preventDefault();
+  const errorBox = $('#login-error');
+  const button = $('#login-submit');
+  errorBox.classList.remove('show');
+  button.disabled = true;
+  try {
+    const payload = await api('/api/auth/login', {
+      method: 'POST',
+      body: {
+        role: state.role,
+        email: $('#login-email').value.trim(),
+        password: $('#login-password').value,
+      },
+    });
+    state.token = payload.token;
+    state.user = payload.user;
+    localStorage.setItem('ecs.token', payload.token);
+    showApp();
+    if (!location.hash || location.hash === '#/') location.hash = '#/dashboard';
+    await renderRoute();
+  } catch (error) {
+    errorBox.textContent = error.message;
+    errorBox.classList.add('show');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function restoreSession() {
+  const token = localStorage.getItem('ecs.token');
+  if (!token) return false;
+  state.token = token;
+  try {
+    const payload = await api('/api/auth/me');
+    state.user = payload.user;
+    showApp();
+    return true;
+  } catch {
+    state.token = null;
+    localStorage.removeItem('ecs.token');
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Modal
+// ---------------------------------------------------------------------------
+function openModal({ title, subtitle, body, submitLabel = 'Save', onSubmit }) {
+  const root = $('#modal-root');
+  root.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal" role="dialog" aria-modal="true">
+        <div class="modal-head">
+          <h2>${esc(title)}</h2>
+          ${subtitle ? `<p>${esc(subtitle)}</p>` : ''}
+        </div>
+        <form id="modal-form">
+          <div class="modal-body">${body}</div>
+          <div class="modal-foot">
+            <button type="button" class="btn ghost" id="modal-cancel">Cancel</button>
+            <button type="submit" class="btn" id="modal-submit">${esc(submitLabel)}</button>
+          </div>
+        </form>
+      </div>
+    </div>`;
+
+  const close = () => { root.innerHTML = ''; };
+  $('#modal-cancel').addEventListener('click', close);
+  $('.modal-backdrop').addEventListener('click', (event) => {
+    if (event.target.classList.contains('modal-backdrop')) close();
+  });
+  $('#modal-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const submit = $('#modal-submit');
+    submit.disabled = true;
+    try {
+      await onSubmit(new FormData(event.target));
+      close();
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  const first = $('input, select, textarea', root);
+  if (first) first.focus();
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+const PAGES = {
+  '#/dashboard': { title: 'Dashboard', subtitle: 'Today at the centre, and the money side of it.', render: renderDashboard },
+  '#/students': { title: 'Students', subtitle: 'Everyone registered, with their parent contacts and fee position.', render: renderStudents },
+  '#/attendance': { title: 'Attendance & QR', subtitle: 'Open a session, show its QR code, watch the class check in.', render: renderAttendance },
+  '#/payments': { title: 'Payments', subtitle: 'Who paid, who did not, and the manager\'s approval.', render: renderPayments },
+  '#/traceability': { title: 'Traceability', subtitle: 'Every requirement, the endpoint behind it, and the screen it appears on.', render: renderTraceability },
+};
+
+async function renderRoute() {
+  if (!state.user) return;
+  const route = PAGES[location.hash] ? location.hash : '#/dashboard';
+  if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+  const page = PAGES[route];
+  $('#page-title').textContent = page.title;
+  $('#page-subtitle').textContent = page.subtitle;
+  $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.route === route));
+  $('#view').innerHTML = '<div class="empty">Loading…</div>';
+  try {
+    await page.render();
+  } catch (error) {
+    $('#view').innerHTML = `<div class="card"><div class="empty">${esc(error.message)}</div></div>`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard
+// ---------------------------------------------------------------------------
+async function renderDashboard() {
+  const data = await api('/api/dashboard');
+  const cards = data.cards;
+  const maxTrend = Math.max(1, ...data.trend.map((d) => d.present));
+  const paid = cards.students - cards.unpaidStudents;
+
+  const view = $('#view');
+  view.innerHTML = `
+    <div class="grid cols-4">
+      <div class="stat">
+        <div class="accent"></div>
+        <div class="label">Students</div>
+        <div class="value">${cards.students}</div>
+        <div class="foot">${data.byCourse.map((c) => `${esc(c.name.split(' - ')[0])}: ${c.students}`).join(' &middot; ')}</div>
+      </div>
+      <div class="stat green">
+        <div class="accent"></div>
+        <div class="label">Present today</div>
+        <div class="value">${cards.presentToday}<small>/ ${cards.expectedToday}</small></div>
+        <div class="foot">${cards.sessionsToday} session${cards.sessionsToday === 1 ? '' : 's'} today &middot; ${cards.attendanceRateToday}% attendance</div>
+      </div>
+      <div class="stat">
+        <div class="accent"></div>
+        <div class="label">Collected this month</div>
+        <div class="value">${Number(cards.collectedEGP).toLocaleString('en-US')}<small>EGP</small></div>
+        <div class="foot">Approved payments only</div>
+      </div>
+      <div class="stat red">
+        <div class="accent"></div>
+        <div class="label">Outstanding</div>
+        <div class="value">${Number(cards.outstandingEGP).toLocaleString('en-US')}<small>EGP</small></div>
+        <div class="foot">${cards.unpaidStudents} student${cards.unpaidStudents === 1 ? '' : 's'} still owe money</div>
+      </div>
+    </div>
+
+    <div class="grid cols-2" style="margin-top:16px">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Attendance, last 7 days</h2>
+            <p>Check-ins recorded per day across all sessions.</p>
+          </div>
+          <span class="badge grey">${data.trend.reduce((sum, d) => sum + d.present, 0)} total</span>
+        </div>
+        <div class="card-body">
+          <div class="chart">
+            ${data.trend.map((day) => `
+              <div class="bar-wrap">
+                <div class="bar-value">${day.present}</div>
+                <div class="bar ${day.present ? '' : 'zero'}" style="height:${Math.round((day.present / maxTrend) * 118) + 6}px"></div>
+                <div class="bar-label">${fmtDay(day.date)}</div>
+              </div>`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Fee position, ${esc(data.month)}</h2>
+            <p>Course fee against approved payments.</p>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="split-bar">
+            <div class="seg green" style="width:${(paid / Math.max(1, cards.students)) * 100}%"></div>
+            <div class="seg red" style="width:${(cards.unpaidStudents / Math.max(1, cards.students)) * 100}%"></div>
+          </div>
+          <div class="legend">
+            <span class="item"><span class="swatch green"></span>${paid} paid in full</span>
+            <span class="item"><span class="swatch red"></span>${cards.unpaidStudents} partial or unpaid</span>
+          </div>
+          <table style="margin-top:18px">
+            <thead><tr><th>Course</th><th>Students</th><th>Monthly fee</th></tr></thead>
+            <tbody>
+              ${data.byCourse.map((course) => `
+                <tr>
+                  <td><strong>${esc(course.name)}</strong></td>
+                  <td>${course.students}</td>
+                  <td>${fmtEGP(course.feeEGP)}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div>
+          <h2>Recent activity</h2>
+          <p>Every payment and every attendance change is stored with the user and the time.</p>
+        </div>
+        <span class="badge indigo">${data.recent.length} entries</span>
+      </div>
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Time</th><th>Action</th><th>Detail</th><th>User</th></tr></thead>
+          <tbody>
+            ${data.recent.map((entry) => `
+              <tr>
+                <td class="muted">${fmtDateTime(entry.at)}</td>
+                <td><span class="badge grey">${esc(entry.action)}</span></td>
+                <td>${esc(entry.detail)}</td>
+                <td>${esc(entry.actor)}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Students
+// ---------------------------------------------------------------------------
+async function renderStudents() {
+  const [{ students }, { courses }] = await Promise.all([api('/api/students'), api('/api/courses')]);
+  state.courses = courses;
+  const canEdit = state.user.role !== 'teacher';
+
+  const view = $('#view');
+  view.innerHTML = `
+    <div class="toolbar">
+      <div class="search">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input class="input" id="student-search" placeholder="Search by name, code or phone">
+      </div>
+      <span class="badge grey" id="student-count">${students.length} students</span>
+      <div class="spacer"></div>
+      ${canEdit ? '<button class="btn" id="add-student">+ Add student</button>' : ''}
+    </div>
+
+    <div class="card">
+      <div class="card-body tight">
+        <table>
+          <thead>
+            <tr>
+              <th>Student</th><th>Course</th><th>Grade</th><th>Phone</th>
+              <th>Parent</th><th>This month</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="students-body">
+            ${students.map((student) => studentRow(student, canEdit)).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+  const search = $('#student-search');
+  search.addEventListener('input', () => {
+    const term = search.value.trim().toLowerCase();
+    const filtered = students.filter((s) =>
+      `${s.name} ${s.code} ${s.phone} ${s.parentPhone}`.toLowerCase().includes(term));
+    $('#students-body').innerHTML = filtered.length
+      ? filtered.map((student) => studentRow(student, canEdit)).join('')
+      : '<tr><td colspan="7" class="empty">No student matches that search.</td></tr>';
+    $('#student-count').textContent = `${filtered.length} of ${students.length} students`;
+    bindStudentActions();
+  });
+
+  bindStudentActions();
+
+  if (canEdit) {
+    $('#add-student').addEventListener('click', () => openModal({
+      title: 'Register a new student',
+      subtitle: 'The parent phone and email are what the centre uses to reach a parent.',
+      submitLabel: 'Register student',
+      body: `
+        <div class="form-grid">
+          <div class="field full"><label>Full name</label><input class="input" name="name" required></div>
+          <div class="field"><label>Grade</label><input class="input" name="grade" placeholder="Grade 12" required></div>
+          <div class="field"><label>Course</label>
+            <select class="input" name="courseId" required>
+              ${courses.map((c) => `<option value="${c.id}">${esc(c.name)} — ${fmtEGP(c.feeEGP)}/month</option>`).join('')}
+            </select>
+          </div>
+          <div class="field"><label>Student phone</label><input class="input" name="phone" placeholder="0100 000 0000" required></div>
+          <div class="field"><label>Student email</label><input class="input" name="email" type="email" placeholder="name@student.center.test" required></div>
+          <div class="field"><label>Parent name</label><input class="input" name="parentName" required></div>
+          <div class="field"><label>Parent phone</label><input class="input" name="parentPhone" placeholder="0100 000 0000" required></div>
+          <div class="field full"><label>Parent email (optional)</label><input class="input" name="parentEmail" type="email"></div>
+        </div>`,
+      onSubmit: async (form) => {
+        const body = Object.fromEntries(form.entries());
+        await api('/api/students', { method: 'POST', body });
+        toast('Student registered.', 'success');
+        await renderStudents();
+      },
+    }));
+  }
+
+  function bindStudentActions() {
+    $$('[data-remove-student]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const id = button.dataset.removeStudent;
+        const student = students.find((s) => s.id === id);
+        if (!confirm(`Remove ${student.name}? Their attendance and payment records are removed with them.`)) return;
+        try {
+          await api(`/api/students/${id}`, { method: 'DELETE' });
+          toast('Student removed.');
+          await renderStudents();
+        } catch (error) {
+          toast(error.message, 'error');
+        }
+      });
+    });
+  }
+}
+
+function studentRow(student, canEdit) {
+  return `
+    <tr>
+      <td>
+        <strong>${esc(student.name)}</strong>
+        <span class="sub">${esc(student.code)} &middot; ${esc(student.email)}</span>
+      </td>
+      <td>${esc(student.courseName)}</td>
+      <td>${esc(student.grade)}</td>
+      <td>${esc(student.phone)}</td>
+      <td>
+        ${esc(student.parentName)}
+        <span class="sub">${esc(student.parentPhone)}</span>
+      </td>
+      <td>
+        ${feeBadge(student.status)}
+        ${student.outstandingEGP > 0 ? `<span class="sub">${fmtEGP(student.outstandingEGP)} due</span>` : `<span class="sub">${fmtEGP(student.paidEGP)} paid</span>`}
+      </td>
+      <td>
+        ${canEdit && state.user.role === 'manager'
+          ? `<button class="btn danger small" data-remove-student="${student.id}">Remove</button>` : ''}
+      </td>
+    </tr>`;
+}
+
+// ---------------------------------------------------------------------------
+// Attendance and QR
+// ---------------------------------------------------------------------------
+async function renderAttendance() {
+  const [{ sessions, today }, { courses }] = await Promise.all([api('/api/sessions'), api('/api/courses')]);
+  state.courses = courses;
+  const view = $('#view');
+
+  const todaySessions = sessions.filter((s) => s.date === today);
+  const otherSessions = sessions.filter((s) => s.date !== today).slice(0, 6);
+  const selected = sessions.find((s) => s.id === state.selectedSessionId) || todaySessions[0] || sessions[0] || null;
+  state.selectedSessionId = selected ? selected.id : null;
+
+  view.innerHTML = `
+    <div class="grid sidebar-right">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Class sessions</h2><p>Today first, then the last sessions.</p></div>
+          <button class="btn small" id="new-session">+ New</button>
+        </div>
+        <div class="card-body">
+          ${sessions.length ? `
+            <div class="session-list" id="session-list">
+              ${todaySessions.map((s) => sessionItem(s, selected)).join('')}
+              ${otherSessions.map((s) => sessionItem(s, selected)).join('')}
+            </div>` : '<div class="empty">No sessions yet. Create one with “+ New”.</div>'}
+        </div>
+      </div>
+
+      <div id="session-panel">
+        ${selected ? '<div class="empty">Loading session…</div>' : '<div class="card"><div class="empty">Create a session to take attendance.</div></div>'}
+      </div>
+    </div>`;
+
+  $$('#session-list .session-item').forEach((item) => {
+    item.addEventListener('click', () => {
+      state.selectedSessionId = item.dataset.sessionId;
+      $$('#session-list .session-item').forEach((i) => i.classList.toggle('active', i === item));
+      loadSessionPanel(item.dataset.sessionId);
+    });
+  });
+
+  $('#new-session').addEventListener('click', () => {
+    const todayValue = new Date().toISOString().slice(0, 10);
+    const mine = state.user.role === 'teacher'
+      ? courses.filter((c) => c.teacherName === state.user.name)
+      : courses;
+    openModal({
+      title: 'Open a class session',
+      subtitle: 'The session is what the QR code belongs to.',
+      submitLabel: 'Open session',
+      body: `
+        <div class="form-grid">
+          <div class="field full"><label>Course</label>
+            <select class="input" name="courseId">
+              ${(mine.length ? mine : courses).map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field"><label>Date</label><input class="input" name="date" type="date" value="${todayValue}" required></div>
+          <div class="field"><label>Start time</label><input class="input" name="startTime" type="time" value="10:00" required></div>
+          <div class="field"><label>Duration (minutes)</label><input class="input" name="durationMinutes" type="number" value="120" min="15"></div>
+          <div class="field"><label>Room</label><input class="input" name="room" value="Hall A"></div>
+          <div class="field full"><label>Topic</label><input class="input" name="topic" placeholder="What the class covers"></div>
+        </div>`,
+      onSubmit: async (form) => {
+        const body = Object.fromEntries(form.entries());
+        body.durationMinutes = Number(body.durationMinutes);
+        const payload = await api('/api/sessions', { method: 'POST', body });
+        state.selectedSessionId = payload.session.id;
+        toast('Session opened.', 'success');
+        await renderAttendance();
+      },
+    });
+  });
+
+  if (selected) {
+    await loadSessionPanel(selected.id);
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(() => {
+      if (location.hash !== '#/attendance' || !state.selectedSessionId) return;
+      refreshAttendanceOnly(state.selectedSessionId);
+    }, 3000);
+  }
+}
+
+function sessionItem(session, selected) {
+  const stateBadge = session.status === 'open'
+    ? '<span class="badge green">Open</span>'
+    : '<span class="badge grey">Closed</span>';
+  return `
+    <div class="session-item ${selected && selected.id === session.id ? 'active' : ''}" data-session-id="${session.id}">
+      <div class="row">
+        <span class="course">${esc(session.courseName)}</span>
+        ${stateBadge}
+      </div>
+      <div class="when">${esc(fmtDayFull(session.date))} &middot; ${esc(session.startTime)} &middot; ${esc(session.room)} &middot; ${session.present}/${session.enrolled} present</div>
+    </div>`;
+}
+
+async function loadSessionPanel(sessionId) {
+  const panel = $('#session-panel');
+  if (!panel) return;
+  const data = await api(`/api/sessions/${sessionId}/attendance`);
+  const session = data.session;
+  let qrData = null;
+  if (session.status === 'open' && session.qrState === 'active') {
+    try { qrData = await api(`/api/sessions/${sessionId}/qr`); } catch { qrData = null; }
+  }
+
+  panel.innerHTML = `
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>${esc(session.courseName)}</h2>
+          <p>${esc(fmtDayFull(session.date))} &middot; ${esc(session.startTime)} &middot; ${esc(session.room)} &middot; ${esc(session.teacherName)}${session.topic ? ` &middot; ${esc(session.topic)}` : ''}</p>
+        </div>
+        ${session.status === 'open' ? '<span class="badge green">Open</span>' : '<span class="badge grey">Closed</span>'}
+      </div>
+      <div class="card-body qr-panel">
+        ${qrData ? `
+          <div class="qr-frame">${qrData.qrSvg}</div>
+          <div class="qr-meta">
+            Project this in the room. Valid until ${fmtTime(qrData.expiresAt)}${session.status === 'open' ? '' : ' (session closed)'}.
+            <br><span class="qr-token">${esc(qrData.token)}</span>
+          </div>
+          <div class="qr-actions">
+            <a class="btn ghost" href="${esc(qrData.checkInUrl)}" target="_blank" rel="noopener">Open check-in page</a>
+            <button class="btn" id="regen-qr">Generate new code</button>
+            <button class="btn danger" id="close-session">Close session</button>
+          </div>
+        ` : session.status === 'open' ? `
+          <div class="placeholder-qr">No active QR code for this session.<br>Generate one and project it for the class.</div>
+          <div class="qr-actions">
+            <button class="btn" id="regen-qr">Generate QR code</button>
+            <button class="btn danger" id="close-session">Close session</button>
+          </div>
+        ` : `
+          <div class="placeholder-qr">This session is closed.<br>Its QR code no longer works.</div>
+        `}
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div><h2>Checked in</h2><p>Updates every 3 seconds while the session is open.</p></div>
+        <span class="badge indigo" id="present-count">${data.attendance.length} / ${session.enrolled}</span>
+      </div>
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Student</th><th>Code</th><th>Checked in at</th><th>Method</th><th>Fees</th></tr></thead>
+          <tbody id="attendance-body">
+            ${attendanceRowHtml(data.attendance)}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+  const regen = $('#regen-qr');
+  if (regen) {
+    regen.addEventListener('click', async () => {
+      regen.disabled = true;
+      try {
+        await api(`/api/sessions/${sessionId}/qr`, { method: 'POST' });
+        toast('New QR code generated. The old one stopped working.', 'success');
+        await loadSessionPanel(sessionId);
+      } catch (error) {
+        toast(error.message, 'error');
+        regen.disabled = false;
+      }
+    });
+  }
+  const close = $('#close-session');
+  if (close) {
+    close.addEventListener('click', async () => {
+      if (!confirm('Close this session? Its QR code stops working immediately.')) return;
+      try {
+        await api(`/api/sessions/${sessionId}/close`, { method: 'POST' });
+        toast('Session closed, QR code invalidated.');
+        await renderAttendance();
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    });
+  }
+}
+
+function attendanceRowHtml(rows) {
+  if (!rows.length) return '<tr><td colspan="5" class="empty">Nobody has checked in yet.</td></tr>';
+  return rows.map((row) => `
+    <tr>
+      <td><strong>${esc(row.studentName)}</strong></td>
+      <td class="mono">${esc(row.studentCode)}</td>
+      <td>${fmtTime(row.checkedInAt)}</td>
+      <td><span class="badge grey">${esc(row.method)}</span></td>
+      <td>${row.feeWarning ? '<span class="badge amber">Fees due</span>' : '<span class="badge green">Clear</span>'}</td>
+    </tr>`).join('');
+}
+
+async function refreshAttendanceOnly(sessionId) {
+  try {
+    const data = await api(`/api/sessions/${sessionId}/attendance`);
+    const body = $('#attendance-body');
+    if (body && body.innerHTML !== attendanceRowHtml(data.attendance)) {
+      body.innerHTML = attendanceRowHtml(data.attendance);
+      const counter = $('#present-count');
+      if (counter) counter.textContent = `${data.attendance.length} / ${data.session.enrolled}`;
+    }
+  } catch {
+    /* a poll failure is not worth interrupting the screen for */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Payments
+// ---------------------------------------------------------------------------
+async function renderPayments() {
+  const [status, { payments }] = await Promise.all([
+    api('/api/payments/status'),
+    api('/api/payments'),
+  ]);
+  const isManager = state.user.role === 'manager';
+  const canRecord = state.user.role !== 'teacher';
+  const owing = status.students.filter((s) => s.outstandingEGP > 0);
+  const pending = payments.filter((p) => p.status === 'pending');
+
+  $('#view').innerHTML = `
+    <div class="grid cols-3">
+      <div class="stat green">
+        <div class="accent"></div>
+        <div class="label">Collected, ${esc(status.month)}</div>
+        <div class="value">${Number(status.students.reduce((sum, s) => sum + s.paidEGP, 0)).toLocaleString('en-US')}<small>EGP</small></div>
+        <div class="foot">${status.summary.paid} students paid in full</div>
+      </div>
+      <div class="stat red">
+        <div class="accent"></div>
+        <div class="label">Outstanding</div>
+        <div class="value">${Number(status.summary.outstandingEGP).toLocaleString('en-US')}<small>EGP</small></div>
+        <div class="foot">${owing.length} students to follow up</div>
+      </div>
+      <div class="stat amber">
+        <div class="accent"></div>
+        <div class="label">Waiting for approval</div>
+        <div class="value">${pending.length}</div>
+        <div class="foot">${isManager ? 'You are the manager: approve them below.' : 'Only the manager can approve.'}</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div>
+          <h2>Who has not paid this month</h2>
+          <p>The list the secretary works from at the front desk.</p>
+        </div>
+        ${canRecord ? '<button class="btn" id="record-payment">+ Record payment</button>' : ''}
+      </div>
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Student</th><th>Course</th><th>Fee</th><th>Paid</th><th>Still due</th><th>Status</th><th></th></tr></thead>
+          <tbody>
+            ${owing.length ? owing.map((student) => `
+              <tr>
+                <td><strong>${esc(student.name)}</strong><span class="sub">${esc(student.code)} &middot; parent ${esc(student.parentPhone)}</span></td>
+                <td>${esc(student.courseName)}</td>
+                <td>${fmtEGP(student.feeEGP)}</td>
+                <td>${fmtEGP(student.paidEGP)}</td>
+                <td><strong>${fmtEGP(student.outstandingEGP)}</strong></td>
+                <td>${feeBadge(student.status)}</td>
+                <td>${canRecord ? `<button class="btn ghost small" data-pay="${student.id}" data-amount="${student.outstandingEGP}">Record</button>` : ''}</td>
+              </tr>`).join('') : '<tr><td colspan="7" class="empty">Everyone has paid this month.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div>
+          <h2>Payment records</h2>
+          <p>Every payment stores the amount, the purpose, who took it and who approved it.</p>
+        </div>
+        <span class="badge grey">${payments.length} records</span>
+      </div>
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Student</th><th>Amount</th><th>Purpose</th><th>Method</th><th>Recorded by</th><th>Status</th><th></th></tr></thead>
+          <tbody>
+            ${payments.map((payment) => `
+              <tr>
+                <td><strong>${esc(payment.studentName)}</strong><span class="sub">${esc(payment.studentCode)} &middot; ${fmtDateTime(payment.paidAt)}</span></td>
+                <td><strong>${fmtEGP(payment.amountEGP)}</strong></td>
+                <td><span class="badge grey">${esc(payment.purpose)}</span></td>
+                <td>${esc(payment.method)}</td>
+                <td>${esc(payment.recordedBy)}</td>
+                <td>
+                  ${payment.status === 'approved'
+                    ? '<span class="badge green">Approved</span>'
+                    : '<span class="badge amber">Pending</span>'}
+                  ${payment.approvedBy ? `<span class="sub">by ${esc(payment.approvedBy)}</span>` : ''}
+                </td>
+                <td>
+                  ${isManager && payment.status === 'pending'
+                    ? `<button class="btn small" data-approve="${payment.id}">Approve</button>` : ''}
+                </td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+  $$('[data-approve]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/payments/${button.dataset.approve}/approve`, { method: 'POST' });
+        toast('Payment approved.', 'success');
+        await renderPayments();
+      } catch (error) {
+        toast(error.message, 'error');
+        button.disabled = false;
+      }
+    });
+  });
+
+  const openRecord = (studentId, amount) => openModal({
+    title: 'Record a payment',
+    subtitle: 'It waits for the manager\'s approval before it counts.',
+    submitLabel: 'Record payment',
+    body: `
+      <div class="form-grid">
+        <div class="field full"><label>Student</label>
+          <select class="input" name="studentId">
+            ${status.students.map((s) => `<option value="${s.id}" ${s.id === studentId ? 'selected' : ''}>${esc(s.name)} — ${esc(s.courseName)} (${fmtEGP(s.outstandingEGP)} due)</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Amount (EGP)</label><input class="input" name="amountEGP" type="number" min="1" value="${amount || 600}" required></div>
+        <div class="field"><label>Purpose</label>
+          <select class="input" name="purpose">
+            <option value="subscription">Subscription</option>
+            <option value="lesson">Lesson</option>
+            <option value="test">Test</option>
+          </select>
+        </div>
+        <div class="field"><label>Method</label>
+          <select class="input" name="method">
+            <option value="cash">Cash</option>
+            <option value="card">Card</option>
+            <option value="transfer">Transfer</option>
+          </select>
+        </div>
+        <div class="field"><label>Note (optional)</label><input class="input" name="note"></div>
+      </div>`,
+    onSubmit: async (form) => {
+      const body = Object.fromEntries(form.entries());
+      body.amountEGP = Number(body.amountEGP);
+      await api('/api/payments', { method: 'POST', body });
+      toast('Payment recorded. Waiting for approval.', 'success');
+      await renderPayments();
+    },
+  });
+
+  const record = $('#record-payment');
+  if (record) record.addEventListener('click', () => openRecord(null, null));
+  $$('[data-pay]').forEach((button) => {
+    button.addEventListener('click', () => openRecord(button.dataset.pay, button.dataset.amount));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Traceability
+// ---------------------------------------------------------------------------
+async function renderTraceability() {
+  const [meta, backups] = await Promise.all([
+    api('/api/meta/traceability'),
+    api('/api/meta/backups').catch(() => ({ backups: [] })),
+  ]);
+  const counts = {
+    implemented: meta.requirements.filter((r) => r.status === 'implemented').length,
+    partial: meta.requirements.filter((r) => r.status === 'partial').length,
+    out: meta.requirements.filter((r) => r.status === 'out-of-scope').length,
+  };
+
+  $('#view').innerHTML = `
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>How the system is put together</h2>
+          <p>Analysis and design on the left, implementation on the right.</p>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="arch">
+          <div class="node">
+            <div class="kicker">Frontend</div>
+            <h3>HTML, CSS, JavaScript</h3>
+            <p>Six screens in public/: login, dashboard, students, attendance, payments, traceability, plus the phone check-in page.</p>
+          </div>
+          <div class="node">
+            <div class="kicker">API</div>
+            <h3>HTTP endpoints</h3>
+            <p>${meta.routes.length} endpoints over GET, POST, PUT and DELETE, with 200 / 201 / 204 / 400 / 401 / 403 / 404 / 409 / 410.</p>
+          </div>
+          <div class="node">
+            <div class="kicker">Backend</div>
+            <h3>Node.js, no framework</h3>
+            <p>Router, then service rules, then data access: role checks, approval, QR expiry, one check-in per student.</p>
+          </div>
+          <div class="node">
+            <div class="kicker">Database</div>
+            <h3>JSON document</h3>
+            <p>Seven tables in data/db.json: users, courses, students, sessions, attendance, payments, audit. The requirements name MySQL; the table shapes are the same.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="section-title">
+      <h2>Requirements to endpoints to screens</h2>
+      <p>${counts.implemented} implemented &middot; ${counts.partial} partial &middot; ${counts.out} out of this demo's scope</p>
+    </div>
+
+    <div class="card">
+      <div class="card-body tight">
+        <table class="trace-table">
+          <thead><tr><th style="width:52px">ID</th><th>Requirement</th><th style="width:200px">Endpoint</th><th style="width:140px">Screen</th><th style="width:120px">Status</th></tr></thead>
+          <tbody>
+            ${meta.requirements.map((req) => `
+              <tr>
+                <td><span class="req-id">${esc(req.id)}</span></td>
+                <td>
+                  ${esc(req.requirement)}
+                  <span class="sub">From the document: ${esc(req.source)}</span>
+                  <span class="sub">${esc(req.note)}</span>
+                </td>
+                <td>${req.endpoints.length ? req.endpoints.map((e) => `<code>${esc(e)}</code>`).join('<br>') : '<span class="muted">—</span>'}</td>
+                <td>${req.screens.length ? esc(req.screens.join(', ')) : '<span class="muted">—</span>'}</td>
+                <td>
+                  ${req.status === 'implemented' ? '<span class="badge green">Implemented</span>' : ''}
+                  ${req.status === 'partial' ? '<span class="badge amber">Partial</span>' : ''}
+                  ${req.status === 'out-of-scope' ? '<span class="badge grey">Out of scope</span>' : ''}
+                </td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="section-title">
+      <h2>The API</h2>
+      <p>Read from the server's own route table, so this list is always the code.</p>
+    </div>
+
+    <div class="card">
+      <div class="card-body tight">
+        <table class="api-table">
+          <thead><tr><th style="width:86px">Method</th><th style="width:280px">Path</th><th>Purpose</th><th style="width:170px">Roles</th><th style="width:260px">Status codes</th></tr></thead>
+          <tbody>
+            ${meta.routes.map((r) => `
+              <tr>
+                <td><span class="method ${esc(r.method)}">${esc(r.method)}</span></td>
+                <td><code>${esc(r.path)}</code></td>
+                <td>${esc(r.summary)}<span class="sub">Screen: ${esc(r.screen)} &middot; ${r.requirements.map(esc).join(', ')}</span></td>
+                <td>${esc(r.roles.join(', '))}</td>
+                <td class="muted small">${esc(r.codes)}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid cols-2" style="margin-top:16px">
+      <div class="card">
+        <div class="card-head"><div><h2>Daily backups</h2><p>One copy per day in data/backups/.</p></div></div>
+        <div class="card-body tight">
+          <table>
+            <thead><tr><th>File</th><th>Size</th><th>Taken</th></tr></thead>
+            <tbody>
+              ${backups.backups.length ? backups.backups.map((b) => `
+                <tr><td class="mono small">${esc(b.file)}</td><td>${(b.bytes / 1024).toFixed(1)} KB</td><td class="muted">${fmtDateTime(b.createdAt)}</td></tr>`).join('')
+                : '<tr><td colspan="3" class="empty">No backup yet.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2>Screens</h2><p>What each one is for.</p></div></div>
+        <div class="card-body tight">
+          <table>
+            <thead><tr><th>Screen</th><th>Where</th><th>Purpose</th></tr></thead>
+            <tbody>
+              ${meta.screens.map((s) => `
+                <tr><td><strong>${esc(s.name)}</strong></td><td class="mono small">${esc(s.route)}</td><td class="muted small">${esc(s.description)}</td></tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+$$('#role-grid .role-tile').forEach((tile) => {
+  tile.addEventListener('click', () => {
+    $$('#role-grid .role-tile').forEach((t) => t.classList.toggle('selected', t === tile));
+    state.role = tile.dataset.role;
+    $('#login-email').value = DEMO[state.role].email;
+    $('#login-password').value = DEMO[state.role].password;
+    $('#login-error').classList.remove('show');
+  });
+});
+
+$('#login-form').addEventListener('submit', doLogin);
+$('#logout-btn').addEventListener('click', () => signOut());
+window.addEventListener('hashchange', () => { if (state.user) renderRoute(); });
+
+$('#today-label').textContent = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+
+(async function boot() {
+  const restored = await restoreSession();
+  if (restored) await renderRoute();
+})();

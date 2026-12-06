@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>Check in - Educational Center System</title>
+  <style>
+    :root {
+      --ink: #0f172a;
+      --body: #334155;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --accent: #4f46e5;
+      --green: #15803d;
+      --red: #b91c1c;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #f5f7fb;
+      font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
+      color: var(--body);
+      padding: 22px 16px 40px;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0 0 auto 0;
+      height: 250px;
+      background: linear-gradient(180deg, #0b1220 0%, #16233c 100%);
+      z-index: 0;
+    }
+    .phone { max-width: 440px; margin: 0 auto; position: relative; z-index: 1; }
+    .top { color: #fff; text-align: center; padding: 10px 0 26px; }
+    .top .glyph {
+      width: 44px; height: 44px; border-radius: 13px; margin: 0 auto 12px;
+      background: linear-gradient(140deg, #6366f1, #22d3ee);
+      display: grid; place-items: center; color: #0b1220; font-weight: 700; font-size: 15px;
+    }
+    .top h1 { font-size: 19px; margin: 0 0 4px; color: #fff; font-weight: 600; }
+    .top p { margin: 0; font-size: 13px; color: #9fb0c9; }
+    .card {
+      background: #fff; border-radius: 18px; padding: 20px;
+      box-shadow: 0 20px 50px -28px rgba(15, 23, 42, 0.6);
+      border: 1px solid var(--line);
+    }
+    .session-line { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 4px; }
+    .session-line h2 { font-size: 16px; margin: 0; color: var(--ink); }
+    .session-meta { font-size: 12.5px; color: var(--muted); margin: 0 0 18px; }
+    .badge { font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: #dcfce7; color: var(--green); }
+    .search {
+      width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
+      font-size: 15px; outline: none; margin-bottom: 14px;
+    }
+    .search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79,70,229,.13); }
+    .student-list { display: grid; gap: 8px; max-height: 46vh; overflow: auto; }
+    .student {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 13px 14px; border: 1px solid var(--line); border-radius: 13px;
+      background: #fff; cursor: pointer; font-size: 15px; color: var(--ink); text-align: left;
+      transition: border-color .12s, background .12s;
+    }
+    .student:hover, .student:active { border-color: var(--accent); background: #f7f8ff; }
+    .student .who { display: flex; flex-direction: column; }
+    .student .code { font-size: 11.5px; color: var(--muted); font-family: Consolas, monospace; }
+    .student .go { color: var(--accent); font-size: 12.5px; font-weight: 600; }
+    .student.done { opacity: .55; }
+    .student.done .go { color: var(--green); }
+    .result { text-align: center; padding: 8px 4px 4px; }
+    .result .icon {
+      width: 66px; height: 66px; border-radius: 50%; margin: 4px auto 16px;
+      display: grid; place-items: center; font-size: 30px;
+    }
+    .result.ok .icon { background: #dcfce7; color: var(--green); }
+    .result.warn .icon { background: #fef3c7; color: #b45309; }
+    .result.err .icon { background: #fee2e2; color: var(--red); }
+    .result h2 { font-size: 19px; margin: 0 0 8px; color: var(--ink); }
+    .result p { font-size: 14px; margin: 0 0 6px; color: var(--body); }
+    .result .note { font-size: 12.5px; color: var(--muted); margin-top: 12px; }
+    .btn {
+      display: inline-block; width: 100%; padding: 13px; border-radius: 12px; border: none;
+      background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
+      margin-top: 18px;
+    }
+    .btn.ghost { background: #fff; color: var(--ink); border: 1px solid var(--line); }
+    .loading { text-align: center; color: var(--muted); padding: 30px 0; font-size: 14px; }
+    .foot { text-align: center; color: var(--muted); font-size: 11.5px; margin-top: 18px; }
+  </style>
+</head>
+<body>
+  <div class="phone">
+    <div class="top">
+      <div class="glyph">EC</div>
+      <h1>Attendance check-in</h1>
+      <p>Educational Center System</p>
+    </div>
+    <div class="card" id="card">
+      <div class="loading">Reading the QR code…</div>
+    </div>
+    <div class="foot">No internet needed: this page is served by the centre's own machine.</div>
+  </div>
+
+  <script>
+    const token = new URLSearchParams(location.search).get('t');
+    const card = document.getElementById('card');
+    let session = null;
+
+    function esc(value) {
+      return String(value === undefined || value === null ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function timeOf(iso) {
+      return new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    function dayOf(dateStr) {
+      const d = new Date(dateStr + 'T00:00:00');
+      return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+    }
+
+    function errorScreen(title, message, note) {
+      card.innerHTML = `
+        <div class="result err">
+          <div class="icon">!</div>
+          <h2>${esc(title)}</h2>
+          <p>${esc(message)}</p>
+          ${note ? `<div class="note">${esc(note)}</div>` : ''}
+        </div>`;
+    }
+
+    async function load() {
+      if (!token) {
+        errorScreen('No QR code', 'This page has to be opened from the QR code shown in the classroom.', 'Ask the teacher or the secretary for the current code.');
+        return;
+      }
+      try {
+        const response = await fetch(`/api/public/session/${encodeURIComponent(token)}`);
+        const data = await response.json();
+        if (!response.ok) {
+          errorScreen(response.status === 410 ? 'This code has expired' : 'Code not recognised', data.error || 'The QR code could not be used.', 'Ask the teacher for the new code on the screen.');
+          return;
+        }
+        session = data;
+        render();
+      } catch {
+        errorScreen('Cannot reach the centre', 'The check-in server did not answer.', 'Check that you are on the centre Wi-Fi.');
+      }
+    }
+
+    function render() {
+      const checked = new Set(session.alreadyCheckedIn);
+      card.innerHTML = `
+        <div class="session-line">
+          <h2>${esc(session.course.name)}</h2>
+          <span class="badge">Open</span>
+        </div>
+        <p class="session-meta">${esc(dayOf(session.session.date))} &middot; ${esc(session.session.startTime)} &middot; ${esc(session.course.room)} &middot; ${esc(session.session.teacherName)}</p>
+        <input class="search" id="search" placeholder="Find your name">
+        <div class="student-list" id="list"></div>`;
+
+      const list = document.getElementById('list');
+      const draw = (term = '') => {
+        const filtered = session.students.filter((s) =>
+          `${s.name} ${s.code}`.toLowerCase().includes(term.toLowerCase()));
+        list.innerHTML = filtered.length ? filtered.map((student) => {
+          const done = checked.has(student.code);
+          return `
+            <button class="student ${done ? 'done' : ''}" data-code="${esc(student.code)}" ${done ? 'disabled' : ''}>
+              <span class="who">
+                <span>${esc(student.name)}</span>
+                <span class="code">${esc(student.code)} &middot; ${esc(student.grade)}</span>
+              </span>
+              <span class="go">${done ? 'Checked in' : 'Check in'}</span>
+            </button>`;
+        }).join('') : '<div class="loading">No name matches that.</div>';
+        list.querySelectorAll('.student').forEach((button) => {
+          button.addEventListener('click', () => checkIn(button.dataset.code));
+        });
+      };
+      draw();
+      document.getElementById('search').addEventListener('input', (event) => draw(event.target.value));
+    }
+
+    async function checkIn(studentCode) {
+      card.innerHTML = '<div class="loading">Sending…</div>';
+      try {
+        const response = await fetch('/api/attendance/checkin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token, studentCode }),
+        });
+        const data = await response.json();
+        if (response.status === 201) {
+          successScreen(data);
+        } else if (response.status === 409) {
+          card.innerHTML = `
+            <div class="result warn">
+              <div class="icon">!</div>
+              <h2>Already checked in</h2>
+              <p>You checked in for this class at ${timeOf(data.checkedInAt)}.</p>
+              <button class="btn ghost" onclick="load()">Back to the list</button>
+            </div>`;
+        } else {
+          errorScreen('Not recorded', data.error || 'The check-in was refused.');
+        }
+      } catch {
+        errorScreen('Cannot reach the centre', 'The check-in server did not answer.', 'Check that you are on the centre Wi-Fi.');
+      }
+    }
+
+    function successScreen(data) {
+      card.innerHTML = `
+        <div class="result ${data.feeWarning ? 'warn' : 'ok'}">
+          <div class="icon">${data.feeWarning ? '!' : '✓'}</div>
+          <h2>Attendance recorded</h2>
+          <p><strong>${esc(data.attendance.studentName)}</strong> &middot; ${esc(data.attendance.studentCode)}</p>
+          <p>${timeOf(data.attendance.checkedInAt)} &middot; ${data.present} in the room now</p>
+          ${data.feeWarning ? `<div class="note">${esc(data.feeMessage)}</div>` : ''}
+          <button class="btn ghost" onclick="load()">Done</button>
+        </div>`;
+    }
+
+    load();
+  </script>
+</body>
+</html>

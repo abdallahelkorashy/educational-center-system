@@ -1,0 +1,117 @@
+// Smoke test for the API. Run with the server already listening on :3000.
+const B = 'http://localhost:3000';
+let pass = 0, fail = 0;
+function check(name, cond, extra = '') {
+  if (cond) { pass++; console.log('  ok   ' + name); }
+  else { fail++; console.log('  FAIL ' + name + (extra ? '  -> ' + extra : '')); }
+}
+async function call(path, { method = 'GET', token, body } = {}) {
+  const headers = {};
+  if (body) headers['Content-Type'] = 'application/json';
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const res = await fetch(B + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  let json = null;
+  try { json = await res.json(); } catch { /* 204 */ }
+  return { status: res.status, json };
+}
+
+(async () => {
+  console.log('\nAuth');
+  const bad = await call('/api/auth/login', { method: 'POST', body: { role: 'manager', email: 'manager@center.test', password: 'nope' } });
+  check('wrong password -> 401 "Invalid email or password."', bad.status === 401 && bad.json.error === 'Invalid email or password.', JSON.stringify(bad));
+  const wrongRole = await call('/api/auth/login', { method: 'POST', body: { role: 'teacher', email: 'manager@center.test', password: 'manager123' } });
+  check('wrong role -> 401', wrongRole.status === 401);
+  const mgr = (await call('/api/auth/login', { method: 'POST', body: { role: 'manager', email: 'manager@center.test', password: 'manager123' } })).json;
+  const sec = (await call('/api/auth/login', { method: 'POST', body: { role: 'secretary', email: 'secretary@center.test', password: 'secretary123' } })).json;
+  const tea = (await call('/api/auth/login', { method: 'POST', body: { role: 'teacher', email: 'teacher@center.test', password: 'teacher123' } })).json;
+  check('manager token issued', !!mgr.token);
+  const me = await call('/api/auth/me', { token: mgr.token });
+  check('me returns role manager', me.status === 200 && me.json.user.role === 'manager');
+  const noAuth = await call('/api/students');
+  check('no token -> 401', noAuth.status === 401);
+
+  console.log('\nRole separation');
+  const secCreateUser = await call('/api/students', { method: 'POST', token: sec.token, body: { name: 'x' } });
+  check('secretary can post students (400 for bad body, not 403)', secCreateUser.status === 400, String(secCreateUser.status));
+  const payList = (await call('/api/payments', { token: mgr.token })).json;
+  const pending = payList.payments.find((p) => p.status === 'pending');
+  const teaApprove = await call(`/api/payments/${pending.id}/approve`, { method: 'POST', token: tea.token });
+  check('teacher cannot approve -> 403', teaApprove.status === 403);
+  const secApprove = await call(`/api/payments/${pending.id}/approve`, { method: 'POST', token: sec.token });
+  check('secretary cannot approve -> 403', secApprove.status === 403);
+  const mgrApprove = await call(`/api/payments/${pending.id}/approve`, { method: 'POST', token: mgr.token });
+  check('manager approves -> 200', mgrApprove.status === 200 && mgrApprove.json.payment.status === 'approved');
+  const twice = await call(`/api/payments/${pending.id}/approve`, { method: 'POST', token: mgr.token });
+  check('approve twice -> 409', twice.status === 409);
+  const teaDelete = await call('/api/students/STU-0001', { method: 'DELETE', token: tea.token });
+  check('teacher cannot delete a student -> 403', teaDelete.status === 403);
+
+  console.log('\nStudents');
+  const list = await call('/api/students', { token: mgr.token });
+  check('14 students listed', list.json.students.length === 14);
+  const badStudent = await call('/api/students', { method: 'POST', token: sec.token, body: { name: 'No Email' } });
+  check('missing fields -> 400 with field list', badStudent.status === 400 && Array.isArray(badStudent.json.fields));
+  const newStudent = await call('/api/students', { method: 'POST', token: sec.token, body: {
+    name: 'Test Student', grade: 'Grade 12', phone: '0100 000 0000', email: 'test@student.center.test',
+    parentName: 'Test Parent', parentPhone: '0100 000 0001', courseId: 'CRS-0001' } });
+  check('create student -> 201', newStudent.status === 201 && newStudent.json.student.code.startsWith('S-'), JSON.stringify(newStudent.json));
+  const removed = await call(`/api/students/${newStudent.json.student.id}`, { method: 'DELETE', token: mgr.token });
+  check('delete student -> 204', removed.status === 204);
+
+  console.log('\nQR attendance');
+  const sessions = (await call('/api/sessions', { token: mgr.token })).json;
+  check('history seeded (more than 3 sessions)', sessions.sessions.length > 6, String(sessions.sessions.length));
+  const open = sessions.sessions.find((s) => s.status === 'open');
+  const qr = await call(`/api/sessions/${open.id}/qr`, { method: 'POST', token: mgr.token });
+  check('generate QR -> 200 with svg + url', qr.status === 200 && qr.json.qrSvg.startsWith('<svg') && qr.json.checkInUrl.includes('/checkin.html?t='));
+  const token = qr.json.token;
+  const again = await call(`/api/sessions/${open.id}/qr`, { token: mgr.token });
+  check('GET current QR -> same token', again.status === 200 && again.json.token === token);
+  const pub = await call(`/api/public/session/${token}`);
+  check('public session info -> 200 with class list', pub.status === 200 && pub.json.students.length > 0);
+  const enrolled = pub.json.students.map((s) => s.code);
+  const already = new Set(pub.json.alreadyCheckedIn);
+  const fresh = enrolled.find((c) => !already.has(c));
+  const ci = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: fresh } });
+  check('first check-in -> 201', ci.status === 201 && ci.json.attendance.studentCode === fresh, JSON.stringify(ci.json));
+  const dup = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: fresh } });
+  check('second check-in -> 409', dup.status === 409);
+  const other = (await call('/api/students', { token: mgr.token })).json.students.find((s) => s.courseId !== open.courseId);
+  const notEnrolled = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: other.code } });
+  check('student of another course -> 403', notEnrolled.status === 403);
+  const unknown = await call('/api/attendance/checkin', { method: 'POST', body: { token: 'nope', studentCode: fresh } });
+  check('unknown token -> 404', unknown.status === 404);
+  const close = await call(`/api/sessions/${open.id}/close`, { method: 'POST', token: mgr.token });
+  check('close session -> 200', close.status === 200 && close.json.session.status === 'closed');
+  const afterClose = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: enrolled.find((c) => c !== fresh) } });
+  check('check-in after close -> 410', afterClose.status === 410);
+  const expiredInfo = await call(`/api/public/session/${token}`);
+  check('public page after close -> 410', expiredInfo.status === 410);
+
+  console.log('\nPayments');
+  const record = await call('/api/payments', { method: 'POST', token: sec.token, body: { studentId: 'STU-0004', amountEGP: 600, purpose: 'subscription', method: 'cash' } });
+  check('record payment -> 201 pending', record.status === 201 && record.json.payment.status === 'pending');
+  const status = (await call('/api/payments/status', { token: mgr.token })).json;
+  check('status lists 14 students with a summary', status.students.length === 14 && status.summary.outstandingEGP > 0);
+  const badPurpose = await call('/api/payments', { method: 'POST', token: sec.token, body: { studentId: 'STU-0004', amountEGP: 100, purpose: 'bribe' } });
+  check('bad purpose -> 400', badPurpose.status === 400);
+  const zero = await call('/api/payments', { method: 'POST', token: sec.token, body: { studentId: 'STU-0004', amountEGP: 0, purpose: 'lesson' } });
+  check('zero amount -> 400', zero.status === 400);
+
+  console.log('\nDashboard and metadata');
+  const dash = (await call('/api/dashboard', { token: mgr.token })).json;
+  check('manager dashboard has cards + trend', dash.cards.students === 14 && dash.trend.length === 7);
+  const teacherDash = (await call('/api/dashboard', { token: tea.token })).json;
+  check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
+  const meta = (await call('/api/meta/traceability')).json;
+  check('traceability: 25 requirements and a route table', meta.requirements.length === 25 && meta.routes.length > 15, `${meta.requirements.length}/${meta.routes.length}`);
+  const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
+  check('backup file exists', backups.backups.length >= 1);
+  const notFound = await call('/api/nope');
+  check('unknown endpoint -> 404', notFound.status === 404);
+  const wrongMethod = await call('/api/students', { method: 'PUT' , token: mgr.token});
+  check('wrong method -> 405 or 400', [405, 400].includes(wrongMethod.status), String(wrongMethod.status));
+
+  console.log(`\n${pass} passed, ${fail} failed\n`);
+  process.exit(fail ? 1 : 0);
+})();
