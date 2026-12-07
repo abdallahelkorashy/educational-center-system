@@ -19,12 +19,21 @@ const DEMO = {
   manager: { email: 'manager@center.test', password: 'manager123' },
   secretary: { email: 'secretary@center.test', password: 'secretary123' },
   teacher: { email: 'teacher@center.test', password: 'teacher123' },
+  student: { email: 's1001@student.center.test', password: 'student123' },
 };
 
 const NAV_BY_ROLE = {
   manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
   secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
   teacher: ['#/dashboard', '#/students', '#/attendance', '#/traceability'],
+  student: ['#/student'],
+};
+
+const HOME_BY_ROLE = {
+  manager: '#/dashboard',
+  secretary: '#/dashboard',
+  teacher: '#/dashboard',
+  student: '#/student',
 };
 
 // ---------------------------------------------------------------------------
@@ -119,6 +128,17 @@ function showApp() {
   $$('.nav-item').forEach((item) => {
     item.classList.toggle('hidden', !allowed.includes(item.dataset.route));
   });
+  // A group heading with nothing under it is noise, so each one follows the
+  // items it introduces.
+  $$('.nav-label').forEach((label) => {
+    let node = label.nextElementSibling;
+    let hasVisibleItem = false;
+    while (node && !node.classList.contains('nav-label')) {
+      if (node.classList.contains('nav-item') && !node.classList.contains('hidden')) hasVisibleItem = true;
+      node = node.nextElementSibling;
+    }
+    label.classList.toggle('hidden', !hasVisibleItem);
+  });
 }
 
 function showLogin() {
@@ -158,7 +178,10 @@ async function doLogin(event) {
     state.user = payload.user;
     localStorage.setItem('ecs.token', payload.token);
     showApp();
-    if (!location.hash || location.hash === '#/') location.hash = '#/dashboard';
+    const allowed = NAV_BY_ROLE[state.user.role] || [];
+    if (!location.hash || location.hash === '#/' || !allowed.includes(location.hash)) {
+      location.hash = HOME_BY_ROLE[state.user.role] || '#/dashboard';
+    }
     await renderRoute();
   } catch (error) {
     errorBox.textContent = error.message;
@@ -237,11 +260,17 @@ const PAGES = {
   '#/attendance': { title: 'Attendance & QR', subtitle: 'Open a session, show its QR code, watch the class check in.', render: renderAttendance },
   '#/payments': { title: 'Payments', subtitle: 'Who paid, who did not, and the manager\'s approval.', render: renderPayments },
   '#/traceability': { title: 'Traceability', subtitle: 'Every requirement, the endpoint behind it, and the screen it appears on.', render: renderTraceability },
+  '#/student': { title: 'My dashboard', subtitle: 'Your course, your fees, your attendance and your next class.', render: renderStudentDashboard },
 };
 
 async function renderRoute() {
   if (!state.user) return;
-  const route = PAGES[location.hash] ? location.hash : '#/dashboard';
+  const allowed = NAV_BY_ROLE[state.user.role] || [];
+  let route = PAGES[location.hash] ? location.hash : (HOME_BY_ROLE[state.user.role] || '#/dashboard');
+  if (allowed.length && !allowed.includes(route)) route = allowed[0];
+  // A page this role cannot open falls back to its home page, and the address
+  // bar is corrected so a copied link does not point at a screen it cannot use.
+  if (location.hash !== route) { location.hash = route; return; }
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
   const page = PAGES[route];
   $('#page-title').textContent = page.title;
@@ -860,6 +889,182 @@ async function renderPayments() {
 }
 
 // ---------------------------------------------------------------------------
+// Student dashboard
+// ---------------------------------------------------------------------------
+async function renderStudentDashboard() {
+  const [profile, fees, attendance, schedule] = await Promise.all([
+    api('/api/student/profile'),
+    api('/api/student/payments'),
+    api('/api/student/attendance'),
+    api('/api/student/schedule'),
+  ]);
+  const student = profile.student;
+  const fee = profile.fee;
+  const stats = attendance.summary;
+  const next = schedule.sessions[0] || null;
+  const feeWord = fee.status === 'paid' ? 'paid in full' : fee.status === 'partial' ? 'part paid' : 'not paid yet';
+
+  $('#view').innerHTML = `
+    <div class="grid cols-4">
+      <div class="stat">
+        <div class="accent"></div>
+        <div class="label">My course</div>
+        <div class="value">${profile.courses.length ? esc(profile.courses[0].subject) : '—'}</div>
+        <div class="foot">${profile.courses.length
+          ? `${esc(profile.courses[0].level)} &middot; ${esc(profile.courses[0].name.split(' - ')[1] || profile.courses[0].name)} &middot; ${esc(profile.courses[0].teacherName)}`
+          : 'Not registered in a course'}</div>
+      </div>
+      <div class="stat ${fee.status === 'paid' ? 'green' : 'red'}">
+        <div class="accent"></div>
+        <div class="label">Fees, ${esc(profile.month)}</div>
+        <div class="value">${Number(fee.outstandingEGP > 0 ? fee.outstandingEGP : fee.paidEGP).toLocaleString('en-US')}<small>EGP ${fee.outstandingEGP > 0 ? 'due' : 'paid'}</small></div>
+        <div class="foot">Fee ${fmtEGP(fee.feeEGP)} &middot; ${feeWord}${fee.pendingEGP ? ` &middot; ${fmtEGP(fee.pendingEGP)} waiting for approval` : ''}</div>
+      </div>
+      <div class="stat">
+        <div class="accent"></div>
+        <div class="label">Attendance</div>
+        <div class="value">${stats.rate}%<small>of ${stats.sessions}</small></div>
+        <div class="foot">${stats.present} present &middot; ${stats.absent} absent</div>
+      </div>
+      <div class="stat ${next ? '' : 'amber'}">
+        <div class="accent"></div>
+        <div class="label">Next session</div>
+        <div class="value">${next ? esc(fmtDay(next.date)) : '—'}<small>${next ? esc(next.startTime) : ''}</small></div>
+        <div class="foot">${next
+          ? `${esc(next.room)} &middot; ${esc(next.topic || next.courseName)}`
+          : 'Nothing scheduled yet'}</div>
+      </div>
+    </div>
+
+    <div class="grid cols-2" style="margin-top:16px">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>My courses</h2>
+            <p>The course you are registered in, with the teacher and the monthly fee.</p>
+          </div>
+          <span class="badge indigo">${esc(student.code)}</span>
+        </div>
+        <div class="card-body tight">
+          <table>
+            <thead><tr><th>Course</th><th>Teacher</th><th>Room</th><th>Weekly slot</th><th>Monthly fee</th></tr></thead>
+            <tbody>
+              ${profile.courses.length ? profile.courses.map((course) => `
+                <tr>
+                  <td><strong>${esc(course.name)}</strong><span class="sub">${esc(course.subject)} &middot; ${esc(course.level)}</span></td>
+                  <td>${esc(course.teacherName)}</td>
+                  <td>${esc(course.room)}</td>
+                  <td>${esc(course.schedule)}</td>
+                  <td>${fmtEGP(course.feeEGP)}</td>
+                </tr>`).join('')
+                : '<tr><td colspan="5" class="empty">You are not registered in a course.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        <div class="card-body">
+          <div class="note-line" style="margin-top:0">
+            ${esc(student.name)} &middot; ${esc(student.grade)} &middot; ${esc(student.email)}
+            &middot; parent ${esc(student.parentName)}, ${esc(student.parentPhone)}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Fees and payments</h2>
+            <p>This month first, then every payment recorded for you.</p>
+          </div>
+          ${feeBadge(fee.status)}
+        </div>
+        <div class="card-body">
+          <div class="fee-strip">
+            <div class="cell"><div class="k">Monthly fee</div><div class="v">${fmtEGP(fee.feeEGP)}</div></div>
+            <div class="cell"><div class="k">Approved</div><div class="v">${fmtEGP(fee.paidEGP)}</div></div>
+            <div class="cell"><div class="k">Waiting</div><div class="v">${fmtEGP(fee.pendingEGP)}</div></div>
+            <div class="cell"><div class="k">Still due</div><div class="v">${fmtEGP(fee.outstandingEGP)}</div></div>
+          </div>
+          <table style="margin-top:14px">
+            <thead><tr><th>Paid</th><th>Amount</th><th>Purpose</th><th>Method</th><th>Status</th></tr></thead>
+            <tbody>
+              ${fees.payments.length ? fees.payments.map((payment) => `
+                <tr>
+                  <td>${fmtDateTime(payment.paidAt)}<span class="sub">${esc(payment.month)}</span></td>
+                  <td><strong>${fmtEGP(payment.amountEGP)}</strong></td>
+                  <td><span class="badge grey">${esc(payment.purpose)}</span></td>
+                  <td>${esc(payment.method)}</td>
+                  <td>${payment.status === 'approved'
+                    ? '<span class="badge green">Approved</span>'
+                    : '<span class="badge amber">Waiting for approval</span>'}</td>
+                </tr>`).join('')
+                : '<tr><td colspan="5" class="empty">No payment has been recorded for you yet.</td></tr>'}
+            </tbody>
+          </table>
+          <div class="note-line">
+            Payments are recorded by the secretary at the front desk and count once the manager approves
+            them. Paying online is not part of this demo.
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid cols-2" style="margin-top:16px">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>My attendance</h2>
+            <p>Every session of your course that has already started.</p>
+          </div>
+          <span class="badge ${stats.rate >= 75 ? 'green' : 'amber'}">${stats.present} of ${stats.sessions}</span>
+        </div>
+        <div class="card-body tight">
+          <table>
+            <thead><tr><th>Session</th><th>Checked in</th><th>Status</th></tr></thead>
+            <tbody>
+              ${attendance.sessions.length ? attendance.sessions.map((row) => `
+                <tr>
+                  <td><strong>${esc(fmtDayFull(row.date))}</strong><span class="sub">${esc(row.startTime)} &middot; ${esc(row.topic || row.room)}</span></td>
+                  <td>${row.present ? fmtTime(row.checkedInAt) : '<span class="muted">—</span>'}</td>
+                  <td>${row.present ? '<span class="badge green">Present</span>' : '<span class="badge red">Absent</span>'}</td>
+                </tr>`).join('')
+                : '<tr><td colspan="3" class="empty">No session has run for your course yet.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        <div class="card-body">
+          <div class="note-line" style="margin-top:0">
+            Attendance is recorded when you scan the QR code shown in class, on the check-in page.
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Upcoming sessions</h2>
+            <p>From today onwards, for your course.</p>
+          </div>
+          <span class="badge grey">${schedule.sessions.length} scheduled</span>
+        </div>
+        <div class="card-body">
+          ${schedule.sessions.length ? `
+            <div class="session-list">
+              ${schedule.sessions.slice(0, 8).map((session) => `
+                <div class="session-item static">
+                  <div class="row">
+                    <span class="course">${esc(fmtDayFull(session.date))} &middot; ${esc(session.startTime)}</span>
+                    ${session.status === 'open' ? '<span class="badge green">Open now</span>' : '<span class="badge grey">Scheduled</span>'}
+                  </div>
+                  <div class="when">${esc(session.room)} &middot; ${esc(session.teacherName)}${session.topic ? ` &middot; ${esc(session.topic)}` : ''}${session.checkedIn ? ' &middot; you checked in' : ''}</div>
+                </div>`).join('')}
+            </div>`
+            : '<div class="empty">No upcoming session is scheduled for your course yet.</div>'}
+        </div>
+      </div>
+    </div>`;
+}
+
+// ---------------------------------------------------------------------------
 // Traceability
 // ---------------------------------------------------------------------------
 async function renderTraceability() {
@@ -886,7 +1091,7 @@ async function renderTraceability() {
           <div class="node">
             <div class="kicker">Frontend</div>
             <h3>HTML, CSS, JavaScript</h3>
-            <p>Six screens in public/: login, dashboard, students, attendance, payments, traceability, plus the phone check-in page.</p>
+            <p>Seven screens in public/: login, dashboard, students, attendance, payments, traceability and the student dashboard, plus the phone check-in page.</p>
           </div>
           <div class="node">
             <div class="kicker">API</div>
