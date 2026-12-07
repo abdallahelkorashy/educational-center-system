@@ -17,12 +17,13 @@ connection, no `npm install`.
 
 | Screen | What you can do |
 | --- | --- |
-| **Login** | Pick the role (manager, secretary, teacher), sign in with email and password. A wrong login answers with the exact message from the document: `Invalid email or password.` |
+| **Login** | Pick the role (manager, secretary, teacher, student), sign in with email and password. A wrong login answers with the exact message from the document: `Invalid email or password.` |
 | **Dashboard** | Number of students, who is present today, money collected this month against what is still owed, the last seven days of attendance, and the latest recorded actions. |
 | **Students** | Search the list, see each student's parent contacts and fee position, register a new student, remove one. |
 | **Attendance & QR** | Open a class session, generate its QR code, project it, watch students appear in the list as they check in, close the session. |
 | **Check-in page** | What the QR code opens on a phone: the class list, one tap to check in, confirmation or the reason it was refused. |
 | **Payments** | Who has paid this month, who has not and by how much, record a payment, and the manager approves it. |
+| **Student dashboard** | The student's own screen: the course they are in with its teacher and monthly fee, what this month costs and what is still due, their payment history, their attendance session by session, and their upcoming classes. |
 | **Traceability** | Every requirement from the document mapped to the endpoint and the screen that carry it, the full API list with methods and status codes, and the daily backups on disk. |
 
 Roles are enforced on the server, not by hiding menu items:
@@ -30,7 +31,9 @@ Roles are enforced on the server, not by hiding menu items:
 - **manager** — everything, and the only role that can approve a payment or remove a student
 - **secretary** — students, attendance, payments (recorded payments wait for approval)
 - **teacher** — their own sessions and their students; no payments, no deletion
-- **student** — no login at all: the QR code is the credential (that is the mobile app in the design)
+- **student** — their own dashboard and nothing else: their course, fees, payments, attendance and
+  upcoming sessions. No staff screen and no other student's records. The QR code is still how
+  attendance is recorded in class
 
 ---
 
@@ -82,8 +85,11 @@ and open <http://localhost:4000>.
 | Manager | `manager@center.test` | `manager123` |
 | Secretary | `secretary@center.test` | `secretary123` |
 | Teacher | `teacher@center.test` | `teacher123` |
+| Student | `s1001@student.center.test` (then `s1002` … `s1014`) | `student123` |
 
-Clicking a role on the login screen fills in that account.
+Clicking a role on the login screen fills in that account. There is one student login per
+student, built from the student code: `S-1001` signs in as `s1001@student.center.test`,
+`S-1004` (Salma Fathy, who has not paid this month) as `s1004@student.center.test`, and so on.
 
 ### Try the QR attendance flow (2 minutes)
 
@@ -100,6 +106,20 @@ Clicking a role on the login screen fills in that account.
 
 To try it with a real phone: keep the laptop and the phone on the same Wi-Fi, and use the
 `http://192.168.x.x:3000` address that the server prints at start-up.
+
+### Try the student screen (1 minute)
+
+1. Sign out, pick **Student** on the login screen, and sign in as
+   `s1001@student.center.test` / `student123`.
+2. That is the student's whole workspace: their course and teacher, this month's fee and every
+   payment recorded for them, their attendance session by session with the percentage, and the
+   upcoming sessions of their course.
+3. Sign out and sign in as `s1004@student.center.test` with the same password. That student has
+   not paid this month, so the fee card turns red and says *Unpaid*; nothing of the first
+   student's record is visible.
+4. Try opening `#/students` in the address bar while signed in as a student: the app puts you
+   back on the student dashboard, and the API answers `403` anyway. The server is what enforces
+   the role.
 
 ---
 
@@ -150,6 +170,10 @@ GET    /api/payments              payment records
 POST   /api/payments              record a payment (waits for approval)
 POST   /api/payments/:id/approve  approve it (manager only)
 GET    /api/payments/status       paid / partial / unpaid for every student
+GET    /api/student/profile       the signed-in student, their course and fee position
+GET    /api/student/payments      their own payments and what is still due
+GET    /api/student/attendance    their own attendance record, session by session
+GET    /api/student/schedule      their upcoming sessions
 GET    /api/meta/traceability     requirements, routes and screens
 GET    /api/meta/backups          the daily backup files
 ```
@@ -164,7 +188,8 @@ One JSON document, `data/db.json`, holding seven tables with the same shape the 
 schema would have:
 
 ```
-users       id, name, email, role, passwordHash, active, createdAt
+users       id, name, email, role, passwordHash, active, createdAt,
+            studentId (student accounts only: which student row they belong to)
 courses     id, name, subject, level, feeEGP, teacherId, room, schedule
 students    id, code, name, grade, phone, email, parentName, parentPhone,
             parentEmail, courseId, enrolledAt
@@ -225,9 +250,10 @@ With the server running in one window, open a second `cmd` in the same folder an
 node test/smoke.js
 ```
 
-It checks the API end to end: logins and role refusals, student creation and deletion, the
-QR cycle (generate → check in → duplicate → close → refused), payments and approvals, the
-dashboard, and the metadata endpoints. 36 checks, all passing.
+It checks the API end to end: logins and role refusals, the student role and its own-record
+endpoints, student creation and deletion, the QR cycle (generate → check in → duplicate →
+close → refused), payments and approvals, the dashboard, and the metadata endpoints.
+44 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -236,6 +262,9 @@ dashboard, and the metadata endpoints. 36 checks, all passing.
   Every student already stores the parent phone and email.
 - **Participation and exam marks.** Attendance is the part of the performance score this
   slice has.
+- **Paying fees online, and a student registering themselves for a course.** The student
+  dashboard shows the position and the history; money is still taken at the desk and approved
+  by the manager.
 - **Printable per-student reports** and a full timetable view.
 
 The Traceability page marks each of these as *Partial* or *Out of scope* rather than
