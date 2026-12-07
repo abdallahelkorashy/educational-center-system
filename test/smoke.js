@@ -30,6 +30,25 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const noAuth = await call('/api/students');
   check('no token -> 401', noAuth.status === 401);
 
+  console.log('\nStudent role');
+  const stu = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: 's1001@student.center.test', password: 'student123' } })).json;
+  check('student can sign in', !!stu.token && stu.user.role === 'student');
+  const stuMe = await call('/api/student/profile', { token: stu.token });
+  check('student profile is their own record (S-1001)', stuMe.status === 200 && stuMe.json.student.code === 'S-1001', JSON.stringify(stuMe.json));
+  const stuStudents = await call('/api/students', { token: stu.token });
+  check('student cannot list every student -> 403', stuStudents.status === 403);
+  const stuDash = await call('/api/dashboard', { token: stu.token });
+  check('student cannot read the staff dashboard -> 403', stuDash.status === 403);
+  const teaStudent = await call('/api/student/profile', { token: tea.token });
+  check('a teacher token cannot open the student endpoints -> 403', teaStudent.status === 403);
+  const stuPay = await call('/api/student/payments', { token: stu.token });
+  const monthPaid = stuPay.json.payments.filter((p) => p.month === stuPay.json.month && p.status === 'approved').reduce((sum, p) => sum + p.amountEGP, 0);
+  check('student fee position matches their own approved payments', stuPay.status === 200 && monthPaid === stuPay.json.fee.paidEGP, JSON.stringify(stuPay.json.fee));
+  const stuAtt = await call('/api/student/attendance', { token: stu.token });
+  check('student attendance summary adds up', stuAtt.status === 200 && stuAtt.json.summary.present + stuAtt.json.summary.absent === stuAtt.json.summary.sessions);
+  const stuSched = await call('/api/student/schedule', { token: stu.token });
+  check('student schedule lists their own course sessions', stuSched.status === 200 && Array.isArray(stuSched.json.sessions));
+
   console.log('\nRole separation');
   const secCreateUser = await call('/api/students', { method: 'POST', token: sec.token, body: { name: 'x' } });
   check('secretary can post students (400 for bad body, not 403)', secCreateUser.status === 400, String(secCreateUser.status));
@@ -104,7 +123,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const teacherDash = (await call('/api/dashboard', { token: tea.token })).json;
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 25 requirements and a route table', meta.requirements.length === 25 && meta.routes.length > 15, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 30 requirements and a route table', meta.requirements.length === 30 && meta.routes.length > 15, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
