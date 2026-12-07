@@ -348,7 +348,7 @@ route('POST', '/api/auth/login', {
 });
 
 route('POST', '/api/auth/logout', {
-  roles: ['manager', 'secretary', 'teacher'],
+  roles: ['manager', 'secretary', 'teacher', 'student'],
   summary: 'End the session',
   screen: 'All screens',
   requirements: ['R3'],
@@ -359,7 +359,7 @@ route('POST', '/api/auth/logout', {
 });
 
 route('GET', '/api/auth/me', {
-  roles: ['manager', 'secretary', 'teacher'],
+  roles: ['manager', 'secretary', 'teacher', 'student'],
   summary: 'The signed-in user and role',
   screen: 'All screens',
   requirements: ['R2'],
@@ -836,6 +836,185 @@ route('GET', '/api/payments/status', {
   };
 });
 
+// --- The student's own screens: one student, their own records only ------
+// A student login carries a studentId, and every handler below starts from
+// that record. No handler takes a student id from the request, so one student
+// cannot read another student's fees or attendance by changing a URL.
+
+function currentStudent(user) {
+  const student = user && user.studentId ? store.byId('students', user.studentId) : null;
+  if (!student || !student.active) {
+    fail(403, 'This login is not linked to an active student record.');
+  }
+  return student;
+}
+
+function studentCourses(student) {
+  const course = store.byId('courses', student.courseId);
+  if (!course) return [];
+  return [{
+    id: course.id,
+    name: course.name,
+    subject: course.subject,
+    level: course.level,
+    room: course.room,
+    schedule: course.schedule,
+    feeEGP: course.feeEGP,
+    teacherName: userName(course.teacherId),
+  }];
+}
+
+function studentPayments(student) {
+  return store.where('payments', (p) => p.studentId === student.id)
+    .slice()
+    .sort((a, b) => new Date(b.paidAt) - new Date(a.paidAt))
+    .map((p) => {
+      const course = store.byId('courses', p.courseId);
+      return {
+        id: p.id,
+        courseName: course ? course.name : '',
+        amountEGP: p.amountEGP,
+        purpose: p.purpose,
+        method: p.method,
+        status: p.status,
+        month: p.month,
+        paidAt: p.paidAt,
+        approvedAt: p.approvedAt || null,
+        note: p.note || '',
+      };
+    });
+}
+
+function studentSessionRows(student) {
+  return store.where('sessions', (s) => s.courseId === student.courseId);
+}
+
+function studentAttendanceRows(student) {
+  return studentSessionRows(student)
+    .filter((s) => s.date <= todayStr())
+    .slice()
+    .sort((a, b) => `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`))
+    .map((s) => {
+      const record = store.find('attendance', (a) => a.sessionId === s.id && a.studentId === student.id);
+      return {
+        sessionId: s.id,
+        date: s.date,
+        startTime: s.startTime,
+        topic: s.topic || '',
+        room: s.room,
+        status: s.status,
+        present: Boolean(record),
+        checkedInAt: record ? record.checkedInAt : null,
+        method: record ? record.method : null,
+      };
+    });
+}
+
+route('GET', '/api/student/profile', {
+  roles: ['student'],
+  summary: 'The signed-in student, their course and this month\'s fee position',
+  screen: 'Student dashboard',
+  requirements: ['R2', 'R26', 'R27'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const month = monthStr();
+  return {
+    status: 200,
+    body: {
+      month,
+      student: {
+        id: student.id,
+        code: student.code,
+        name: student.name,
+        grade: student.grade,
+        phone: student.phone,
+        email: student.email,
+        parentName: student.parentName,
+        parentPhone: student.parentPhone,
+        enrolledAt: student.enrolledAt,
+      },
+      courses: studentCourses(student),
+      fee: feePosition(student, month),
+    },
+  };
+});
+
+route('GET', '/api/student/payments', {
+  roles: ['student'],
+  summary: 'The student\'s own payments and what is still owed this month',
+  screen: 'Student dashboard',
+  requirements: ['R14', 'R15', 'R28'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const month = monthStr();
+  return {
+    status: 200,
+    body: {
+      month,
+      fee: feePosition(student, month),
+      payments: studentPayments(student),
+    },
+  };
+});
+
+route('GET', '/api/student/attendance', {
+  roles: ['student'],
+  summary: 'The student\'s own attendance record, session by session',
+  screen: 'Student dashboard',
+  requirements: ['R9', 'R13', 'R29'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const rows = studentAttendanceRows(student);
+  const present = rows.filter((row) => row.present).length;
+  return {
+    status: 200,
+    body: {
+      summary: {
+        sessions: rows.length,
+        present,
+        absent: rows.length - present,
+        rate: rows.length ? Math.round((present / rows.length) * 100) : 0,
+      },
+      sessions: rows,
+    },
+  };
+});
+
+route('GET', '/api/student/schedule', {
+  roles: ['student'],
+  summary: 'The student\'s upcoming sessions for their course',
+  screen: 'Student dashboard',
+  requirements: ['R24', 'R30'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const today = todayStr();
+  const sessions = studentSessionRows(student)
+    .filter((s) => s.date >= today)
+    .slice()
+    .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`))
+    .map((s) => {
+      const course = store.byId('courses', s.courseId);
+      const record = store.find('attendance', (a) => a.sessionId === s.id && a.studentId === student.id);
+      return {
+        id: s.id,
+        date: s.date,
+        startTime: s.startTime,
+        durationMinutes: s.durationMinutes,
+        room: s.room,
+        topic: s.topic || '',
+        courseName: course ? course.name : '',
+        teacherName: course ? userName(course.teacherId) : '',
+        status: s.status,
+        checkedIn: Boolean(record),
+      };
+    });
+  return { status: 200, body: { today, sessions } };
+});
+
 // --- Reports and metadata -------------------------------------------------
 
 route('GET', '/api/dashboard', {
@@ -1023,6 +1202,7 @@ server.listen(PORT, () => {
   console.log('    manager@center.test   / manager123');
   console.log('    secretary@center.test / secretary123');
   console.log('    teacher@center.test   / teacher123');
+  console.log('    s1001@student.center.test / student123   (one login per student)');
   console.log('');
   if (created) console.log('  First run: the database was created with demo data.');
   if (backup) console.log(`  Daily backup written: data/backups/${backup}`);
