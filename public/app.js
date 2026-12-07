@@ -1002,6 +1002,7 @@ $$('#role-grid .role-tile').forEach((tile) => {
     $('#login-error').classList.remove('show');
   });
 });
+
 $$('.nav-item').forEach((item) => {
   item.addEventListener('click', () => {
     if (location.hash === item.dataset.route) renderRoute();
