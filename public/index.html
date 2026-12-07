@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Educational Center System</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Ctext x='16' y='22' font-family='Segoe UI,Arial,sans-serif' font-size='13' font-weight='700' fill='%23ffffff' text-anchor='middle'%3EEC%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -51,6 +52,10 @@
             <svg class="role-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V7l8-3 8 3v12"/><path d="M4 19h16"/><path d="M9 19v-5h6v5"/></svg>
             <span class="role-name">Teacher</span>
           </button>
+          <button type="button" class="role-tile" data-role="student">
+            <svg class="role-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 8.5 12 4l9.5 4.5L12 13 2.5 8.5z"/><path d="M6.5 11v4.6c0 1.4 2.5 2.4 5.5 2.4s5.5-1 5.5-2.4V11"/></svg>
+            <span class="role-name">Student</span>
+          </button>
         </div>
 
         <form id="login-form" autocomplete="off">
@@ -67,11 +72,13 @@
         </form>
 
         <div class="demo-hint">
-          <strong>Demo accounts</strong> &middot; manager@center.test / manager123 &middot;
+          <strong>Staff accounts</strong> &middot; manager@center.test / manager123 &middot;
           secretary@center.test / secretary123 &middot; teacher@center.test / teacher123
           <br>
-          Students do not log in: they open the QR code from the projector, at
-          <code>/checkin.html</code>.
+          <strong>Student accounts</strong> &middot; one per student, built from the student code:
+          s1001@student.center.test / student123 (S-1001 &hellip; S-1014)
+          <br>
+          Attendance in class is still the QR code from the projector, at <code>/checkin.html</code>.
         </div>
       </div>
     </section>
@@ -103,6 +110,12 @@
       <div class="nav-item" data-route="#/payments">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2.5" y="5.5" width="19" height="13" rx="2.5"/><path d="M2.5 10h19"/><path d="M6 15h4"/></svg>
         <span>Payments</span>
+      </div>
+
+      <div class="nav-label">My space</div>
+      <div class="nav-item" data-route="#/student">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 8.5 12 4l9.5 4.5L12 13 2.5 8.5z"/><path d="M6.5 11v4.6c0 1.4 2.5 2.4 5.5 2.4s5.5-1 5.5-2.4V11"/></svg>
+        <span>My dashboard</span>
       </div>
 
       <div class="nav-label">Project</div>
