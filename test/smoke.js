@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 44 requirements and a route table', meta.requirements.length === 44 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 45 requirements and a route table', meta.requirements.length === 45 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -516,6 +516,31 @@ async function call(path, { method = 'GET', token, body } = {}) {
     log.json.notifications.every((row) => row.createdBy === 'Mona Adel' && !!row.queuedAt), JSON.stringify(log.json.notifications.map((r) => r.createdBy)));
   const noEmail = await call('/api/notifications', { method: 'POST', token: sec.token, body: { studentId: 'STU-0002', kind: 'custom', channel: 'email', note: 'hello' } });
   check('a student with no parent email -> 409, not a silent failure', [201, 409].includes(noEmail.status), String(noEmail.status));
+
+  console.log('\nAttendance corrections');
+  const sessionsForFix = (await call('/api/sessions', { token: mgr.token })).json.sessions;
+  const fixSession = sessionsForFix.find((s) => s.present > 0);
+  const fixRows = (await call(`/api/sessions/${fixSession.id}/attendance`, { token: sec.token })).json.attendance;
+  const firstRow = fixRows[0];
+  const newTime = new Date(new Date(firstRow.checkedInAt).getTime() + 3600 * 1000).toISOString();
+  const fixed = await call(`/api/attendance/${firstRow.id}`, { method: 'PUT', token: sec.token, body: { checkedInAt: newTime, method: 'manual' } });
+  check('the secretary corrects a check-in -> 200', fixed.status === 200 && fixed.json.attendance.method === 'manual', JSON.stringify(fixed.json));
+  const reread = (await call(`/api/sessions/${fixSession.id}/attendance`, { token: sec.token })).json.attendance;
+  check('the correction is visible in the record', new Date(reread.find((r) => r.id === firstRow.id).checkedInAt).toISOString() === newTime);
+  const badTime = await call(`/api/attendance/${firstRow.id}`, { method: 'PUT', token: sec.token, body: { checkedInAt: 'yesterday' } });
+  check('a correction that is not a time -> 400', badTime.status === 400, String(badTime.status));
+  const emptyFix = await call(`/api/attendance/${firstRow.id}`, { method: 'PUT', token: sec.token, body: {} });
+  check('a correction with nothing to change -> 400', emptyFix.status === 400, String(emptyFix.status));
+  const teaFix = await call(`/api/attendance/${firstRow.id}`, { method: 'PUT', token: tea.token, body: { method: 'manual' } });
+  check('a teacher cannot correct a check-in -> 403', teaFix.status === 403, String(teaFix.status));
+  const stuFix = await call(`/api/attendance/${firstRow.id}`, { method: 'DELETE', token: stu.token });
+  check('a student cannot delete a check-in -> 403', stuFix.status === 403, String(stuFix.status));
+  const missingFix = await call('/api/attendance/ATT-9999', { method: 'PUT', token: mgr.token, body: { method: 'manual' } });
+  check('correcting an unknown record -> 404', missingFix.status === 404, String(missingFix.status));
+  const dropped = await call(`/api/attendance/${firstRow.id}`, { method: 'DELETE', token: mgr.token });
+  check('the manager deletes a check-in -> 204', dropped.status === 204, String(dropped.status));
+  const afterDrop = (await call(`/api/sessions/${fixSession.id}/attendance`, { token: sec.token })).json.attendance;
+  check('the deleted check-in leaves the record', !afterDrop.some((row) => row.id === firstRow.id), JSON.stringify(afterDrop.map((r) => r.id)));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
