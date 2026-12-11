@@ -20,7 +20,7 @@ connection, no `npm install`.
 | **Login** | Pick the role (manager, secretary, teacher, student), sign in with email and password. A wrong login answers with the exact message from the document: `Invalid email or password.` |
 | **Dashboard** | Number of students, who is present today, money collected this month against what is still owed, the last seven days of attendance, and the latest recorded actions. |
 | **Students** | Search the list, see each student's parent contacts and fee position, register a new student, remove one. A teacher sees their own class list without the parents' numbers or the fees. |
-| **Attendance & QR** | Open a class session, issue its QR code (the secretary), project it, watch students appear in the list as they check in, close the session. |
+| **Attendance & QR** | Open a class session, issue its QR code (the secretary), project it, watch students appear as they check in, close the session, and **correct or delete a wrong check-in** (the desk and the manager). | Open a class session, issue its QR code (the secretary), project it, watch students appear in the list as they check in, close the session. |
 | **Check-in page** | What the QR code opens on a phone: the class it belongs to, the student's own sign-in (remembered after the first time, so the next class is one tap), confirmation or the reason it was refused. |
 | **Payments** | One screen, three money views: the **teacher** sees their own account with the centre (what their lessons collected, their share, what they still owe); the **secretary** sees the lesson money, the centre's share, who still has to pay, and accepts or refuses the students' course requests; the **manager** sees what the teachers pay the centre (the expenses) and approves the payments students made. |
 | **Student dashboard** | The student's own screen: how many courses they are in, their absences and attendance rate, what this month costs and what is still due, their payment history, their attendance session by session, and their next class. |
@@ -171,7 +171,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             195 checks against a running server (see below)
+  smoke.js             204 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -353,7 +353,7 @@ refuse, and the full-room check), the check-in identity rules, the student-code 
 dashboard, the account and role rules (create, change a role, reset a password, switch off,
 delete, and the student login created at registration), expenses and the profit line, and the
 metadata endpoints, the reports over a date range, the monthly parent report, and the notification
-preview, send and log. 195 checks, all passing.
+preview, send and log, and the attendance corrections. 204 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -374,6 +374,19 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 3 (part one): attendance corrections
+
+The audit's ninth gap: a mistaken check-in stayed in the record and in the percentage for ever.
+
+1. **`PUT /api/attendance/:id` and `DELETE /api/attendance/:id`**, manager and secretary. The time,
+   the method and the student the record belongs to can be corrected; moving a record to a student
+   who already has one in that session answers `409`.
+2. **On the Attendance screen** each row in the checked-in table carries Edit and Delete for those
+   two roles (not for a teacher, who sees the list read-only).
+3. **Every correction is an audit row**, so the change is stored with the user and the time, which is
+   what the document asks for.
+4. **Traceability**: R45. **The smoke test grew from 195 to 204 checks.**
 
 ### 11 December 2026, third round, stage 2 (part four): parent notifications
 
