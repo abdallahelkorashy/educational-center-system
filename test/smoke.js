@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 47 requirements and a route table', meta.requirements.length === 47 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 48 requirements and a route table', meta.requirements.length === 48 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -592,6 +592,39 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('the manager can still correct it -> 200', mgrEdit.status === 200, String(mgrEdit.status));
   const teaEdit = await call(`/api/payments/${payId}`, { method: 'PUT', token: tea.token, body: { amountEGP: 100 } });
   check('a teacher cannot edit a payment -> 403', teaEdit.status === 403, String(teaEdit.status));
+
+  console.log('\nCourses');
+  const courseList = await call('/api/courses', { token: mgr.token });
+  check('the manager lists the courses -> 200', courseList.status === 200 && courseList.json.courses.length >= 3, String(courseList.json && courseList.json.courses.length));
+  const badCourse = await call('/api/courses', { method: 'POST', token: mgr.token, body: { name: 'Half a course' } });
+  check('a course without its fields -> 400 with a field list', badCourse.status === 400 && Array.isArray(badCourse.json.fields), JSON.stringify(badCourse.json));
+  const badTeacher = await call('/api/courses', { method: 'POST', token: mgr.token, body: { name: 'Chemistry', subject: 'Chemistry', level: 'Grade 11', teacherId: 'USR-0002', room: 'Hall C', feeEGP: 500 } });
+  check('a course given to a non-teacher -> 400', badTeacher.status === 400, String(badTeacher.status));
+  const madeCourse = await call('/api/courses', { method: 'POST', token: mgr.token, body: {
+    name: 'Chemistry - Section 1', subject: 'Chemistry', level: 'Grade 11', teacherId: 'USR-0003',
+    room: 'Hall C', schedule: 'Sat & Mon, 12:00', feeEGP: 550, capacity: 12, centerSharePercent: 25 } });
+  check('the manager creates a course -> 201', madeCourse.status === 201 && madeCourse.json.course.feeEGP === 550, JSON.stringify(madeCourse.json && madeCourse.json.course));
+  const courseId = madeCourse.json.course.id;
+  const secCourse = await call('/api/courses', { method: 'POST', token: sec.token, body: { name: 'X', subject: 'X', level: 'X', teacherId: 'USR-0003', room: 'X', feeEGP: 1 } });
+  check('the secretary cannot create a course -> 403', secCourse.status === 403, String(secCourse.status));
+  const teaCourse = await call(`/api/courses/${courseId}`, { method: 'PUT', token: tea.token, body: { feeEGP: 1 } });
+  check('a teacher cannot edit a course -> 403', teaCourse.status === 403, String(teaCourse.status));
+  const editedCourse = await call(`/api/courses/${courseId}`, { method: 'PUT', token: mgr.token, body: { feeEGP: 600, capacity: 15, room: 'Hall D' } });
+  check('the manager edits the fee, the capacity and the room -> 200',
+    editedCourse.status === 200 && editedCourse.json.course.feeEGP === 600 && editedCourse.json.course.capacity === 15 && editedCourse.json.course.room === 'Hall D',
+    JSON.stringify(editedCourse.json && editedCourse.json.course));
+  const badFee = await call(`/api/courses/${courseId}`, { method: 'PUT', token: mgr.token, body: { feeEGP: -5 } });
+  check('a negative fee -> 400', badFee.status === 400, String(badFee.status));
+  const emptyEdit = await call(`/api/courses/${courseId}`, { method: 'PUT', token: mgr.token, body: {} });
+  check('an edit with nothing to change -> 400', emptyEdit.status === 400, String(emptyEdit.status));
+  const deletedCourse = await call(`/api/courses/${courseId}`, { method: 'DELETE', token: mgr.token });
+  check('a course with no students and no sessions -> 204', deletedCourse.status === 204, String(deletedCourse.status));
+  const refusedDelete = await call('/api/courses/CRS-0001', { method: 'DELETE', token: mgr.token });
+  check('a course with students -> 409 with the counts', refusedDelete.status === 409 && refusedDelete.json.students > 0, JSON.stringify(refusedDelete.json));
+  const courseOff = await call('/api/courses/CRS-0001', { method: 'PUT', token: mgr.token, body: { active: false } });
+  check('the manager can switch a course off instead -> 200', courseOff.status === 200 && courseOff.json.course.active === false, JSON.stringify(courseOff.json));
+  const courseBackOn = await call('/api/courses/CRS-0001', { method: 'PUT', token: mgr.token, body: { active: true } });
+  check('and back on', courseBackOn.status === 200 && courseBackOn.json.course.active === true);
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
