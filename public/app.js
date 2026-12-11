@@ -2482,7 +2482,7 @@ async function renderStaffCourses() {
     <div class="card">
       <div class="card-body tight">
         <table>
-          <thead><tr><th>Course</th><th>Teacher</th><th>Room</th><th>Weekly slot</th><th>Fee</th><th>Seats</th>${isManager ? '<th></th>' : ''}</tr></thead>
+          <thead><tr><th>Course</th><th>Teacher</th><th>Room</th><th>Weekly slot</th><th>Fee</th><th>Seats</th><th></th></tr></thead>
           <tbody>
             ${courses.length ? courses.map((course) => `
               <tr>
@@ -2492,16 +2492,23 @@ async function renderStaffCourses() {
                 <td>${esc(course.schedule || '—')}</td>
                 <td>${fmtEGP(course.feeEGP)}</td>
                 <td>${course.students} / ${course.capacity}</td>
-                ${isManager ? `<td>
-                  <button class="btn ghost small" data-edit-course="${course.id}">Edit</button>
+                <td>
+                  <button class="btn ghost small" data-class-list="${course.id}">Students</button>
+                  ${isManager ? `<button class="btn ghost small" data-edit-course="${course.id}">Edit</button>
                   <button class="btn ghost small" data-toggle-course="${course.id}" data-active="${course.active ? '1' : '0'}">${course.active ? 'Switch off' : 'Switch on'}</button>
-                  <button class="btn danger small" data-delete-course="${course.id}">Delete</button>
-                </td>` : ''}
-              </tr>`).join('') : '<tr><td colspan="7" class="empty">No course yet.</td></tr>'}
+                  <button class="btn danger small" data-delete-course="${course.id}">Delete</button>` : ''}
+                </td>
+              </tr>`).join('') : '<tr><td colspan="8" class="empty">No course yet.</td></tr>'}
           </tbody>
         </table>
       </div>
     </div>`;
+
+  // The class list is open to everyone who works at the desk or teaches: the
+  // teacher manages the students in their own courses, the secretary in all.
+  $$('[data-class-list]').forEach((button) => {
+    button.addEventListener('click', () => openClassList(courses.find((c) => c.id === button.dataset.classList)));
+  });
 
   if (!isManager) return;
   $('#new-course').addEventListener('click', () => openCourse(null));
@@ -2526,6 +2533,69 @@ async function renderStaffCourses() {
         await api(`/api/courses/${button.dataset.deleteCourse}`, { method: 'DELETE' });
         toast('Course deleted.');
         await renderStaffCourses();
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    });
+  });
+}
+
+// The class list of one course: who is in it, and who could still be added.
+// This is the teacher's own tool on their own course. It is not the course
+// request: a request that is waiting for the secretary shows up here as waiting
+// and cannot be taken from this screen.
+async function openClassList(course) {
+  const { course: info, students, candidates } = await api(`/api/courses/${course.id}/students`);
+  const canManage = ['teacher', 'secretary'].includes(state.user.role);
+  const body = `
+    <div class="stack">
+      <p class="muted small">${esc(info.room || 'Room to be set')} &middot; ${info.enrolled} of ${info.capacity} seats taken${info.full ? ' &middot; full' : ''}</p>
+      <table>
+        <thead><tr><th>Student</th><th>Code</th><th>Grade</th>${canManage ? '<th></th>' : ''}</tr></thead>
+        <tbody>
+          ${students.length ? students.map((s) => `<tr>
+            <td>${esc(s.name)}</td>
+            <td>${esc(s.code)}</td>
+            <td>${esc(s.grade)}</td>
+            ${canManage ? `<td><button type="button" class="btn ghost small" data-remove-student="${s.id}">Remove</button></td>` : ''}
+          </tr>`).join('') : `<tr><td colspan="${canManage ? 4 : 3}" class="empty">Nobody in this course yet.</td></tr>`}
+        </tbody>
+      </table>
+      ${canManage ? `
+      <div class="field">
+        <label>Add a registered student</label>
+        <select class="input" name="studentId">
+          <option value="">Pick a student</option>
+          ${candidates.map((c) => `<option value="${c.id}" ${c.waiting ? 'disabled' : ''}>${esc(c.name)} (${esc(c.code)})${c.waiting ? ' - waiting for the secretary' : ''}</option>`).join('')}
+        </select>
+        <p class="hint">A student who has asked for this course is waiting for the secretary; she decides that one.</p>
+      </div>` : ''}
+    </div>`;
+  openModal({
+    title: `Class list - ${info.name}`,
+    subtitle: canManage
+      ? 'Adding a student here is the class list, not the course request.'
+      : 'Read only: the teacher and the secretary keep this list.',
+    body,
+    submitLabel: canManage ? 'Add student' : 'Close',
+    onSubmit: async (form) => {
+      if (!canManage) return;
+      const studentId = String(form.get('studentId') || '');
+      if (!studentId) throw new Error('Pick a student first.');
+      await api(`/api/courses/${course.id}/students`, { method: 'POST', body: { studentId } });
+      toast('Student added to the course.', 'success');
+      await renderStaffCourses();
+      setTimeout(() => openClassList(course), 0);
+    },
+  });
+  $$('[data-remove-student]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      if (!confirm('Take this student out of the course?')) return;
+      try {
+        await api(`/api/courses/${course.id}/students/${button.dataset.removeStudent}`, { method: 'DELETE' });
+        toast('Student removed from the course.');
+        await renderStaffCourses();
+        await openClassList(course);
       } catch (error) {
         toast(error.message, 'error');
       }
