@@ -171,7 +171,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             204 checks against a running server (see below)
+  smoke.js             213 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -353,12 +353,14 @@ refuse, and the full-room check), the check-in identity rules, the student-code 
 dashboard, the account and role rules (create, change a role, reset a password, switch off,
 delete, and the student login created at registration), expenses and the profit line, and the
 metadata endpoints, the reports over a date range, the monthly parent report, and the notification
-preview, send and log, and the attendance corrections. 204 checks, all passing.
+preview, send and log, the attendance corrections, and the student payment request. 213 checks,
+all passing.
 
 ## 7. What this demo does not cover
 
-- **Paying online.** The student asks for a course and sees what they owe; the money is still
-  taken at the desk, approved by the manager. No card payment.
+- **A card gateway.** The student now starts the payment from their dashboard and chooses cash, card
+  or transfer, and the request reaches the desk with that method; the money is still taken at the
+  desk and approved by the manager, because there is no payment provider in this build.
 - **A real SMS or email gateway.** Notifications are written, previewed and logged, and a send is
   recorded as **queued for the outbox** with the exact address, subject and body a gateway would
   receive. Nothing claims a delivery that did not happen.
@@ -374,6 +376,19 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 3 (part two): the student pays
+
+The audit's eleventh gap: the student saw the dues and the history but had no way to act.
+
+1. **`POST /api/student/payments`**: the signed-in student picks a course, an amount and a method
+   (cash, card at the desk, or transfer) and confirms. The payment is created as `pending` with
+   `source: 'student'` and the chosen method, and the desk sees it in the payment records.
+2. **On the student dashboard** a **Pay fees** button appears while money is due, with the amount
+   defaulted to what is owed. Asking for more than is owed answers `409`.
+3. **The money is still taken and approved at the desk**: there is no card gateway in this build, and
+   the screen says so instead of pretending the payment is complete.
+4. **Traceability**: R46. **The smoke test grew from 204 to 213 checks.**
 
 ### 11 December 2026, third round, stage 3 (part one): attendance corrections
 
