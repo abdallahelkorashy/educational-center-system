@@ -23,9 +23,9 @@ const DEMO = {
 };
 
 const NAV_BY_ROLE = {
-  manager: ['#/dashboard', '#/students', '#/attendance', '#/courses', '#/payments', '#/finance', '#/reports', '#/notifications', '#/staff', '#/traceability'],
-  secretary: ['#/dashboard', '#/students', '#/attendance', '#/courses', '#/payments', '#/reports', '#/notifications', '#/traceability'],
-  teacher: ['#/dashboard', '#/students', '#/attendance', '#/courses', '#/payments', '#/reports', '#/traceability'],
+  manager: ['#/dashboard', '#/students', '#/attendance', '#/schedule', '#/courses', '#/payments', '#/finance', '#/reports', '#/notifications', '#/staff', '#/traceability'],
+  secretary: ['#/dashboard', '#/students', '#/attendance', '#/schedule', '#/courses', '#/payments', '#/reports', '#/notifications', '#/traceability'],
+  teacher: ['#/dashboard', '#/students', '#/attendance', '#/schedule', '#/courses', '#/payments', '#/reports', '#/traceability'],
   student: ['#/student', '#/courses'],
 };
 
@@ -210,11 +210,11 @@ async function restoreSession() {
 // ---------------------------------------------------------------------------
 // Modal
 // ---------------------------------------------------------------------------
-function openModal({ title, subtitle, body, submitLabel = 'Save', onSubmit }) {
+function openModal({ title, subtitle, body, submitLabel = 'Save', onSubmit, wide = false }) {
   const root = $('#modal-root');
   root.innerHTML = `
     <div class="modal-backdrop">
-      <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal${wide ? ' wide' : ''}" role="dialog" aria-modal="true">
         <div class="modal-head">
           <h2>${esc(title)}</h2>
           ${subtitle ? `<p>${esc(subtitle)}</p>` : ''}
@@ -266,6 +266,7 @@ const PAGES = {
   '#/traceability': { title: 'Traceability', subtitle: 'Every requirement, the endpoint behind it, and the screen it appears on.', render: renderTraceability },
   '#/student': { title: 'My dashboard', subtitle: 'Your courses, your absences, your fees and your next class.', render: renderStudentDashboard },
   '#/courses': { title: 'Courses', subtitle: 'Every course at the centre, with its teacher, room, fee and seats.', render: renderCourses },
+  '#/schedule': { title: 'Weekly schedule', subtitle: 'The week as a grid: the course slots that repeat, and the sessions on top of them.', render: renderSchedule },
 };
 
 async function renderRoute() {
@@ -473,7 +474,7 @@ async function renderStudents() {
           <thead>
             <tr>
               <th>Student</th><th>Course</th><th>Grade</th><th>Phone</th>
-              ${isTeacher ? '' : '<th>Parent</th><th>This month</th>'}${canEdit ? '<th></th>' : ''}
+              ${isTeacher ? '' : '<th>Parent</th><th>This month</th>'}<th></th>
             </tr>
           </thead>
           <tbody id="students-body">
@@ -490,7 +491,7 @@ async function renderStudents() {
       `${s.name} ${s.code} ${s.phone} ${s.parentPhone}`.toLowerCase().includes(term));
     $('#students-body').innerHTML = filtered.length
       ? filtered.map((student) => studentRow(student, canEdit, isTeacher)).join('')
-      : `<tr><td colspan="${isTeacher ? 5 : 7}" class="empty">No student matches that search.</td></tr>`;
+      : `<tr><td colspan="${isTeacher ? 6 : 8}" class="empty">No student matches that search.</td></tr>`;
     $('#student-count').textContent = `${filtered.length} of ${students.length} students`;
     bindStudentActions();
   });
@@ -527,6 +528,9 @@ async function renderStudents() {
   }
 
   function bindStudentActions() {
+    $$('[data-performance]').forEach((button) => {
+      button.addEventListener('click', () => openPerformance(students.find((s) => s.id === button.dataset.performance)));
+    });
     $$('[data-remove-student]').forEach((button) => {
       button.addEventListener('click', async () => {
         const id = button.dataset.removeStudent;
@@ -563,10 +567,11 @@ function studentRow(student, canEdit, isTeacher = false) {
         ${feeBadge(student.status)}
         ${student.outstandingEGP > 0 ? `<span class="sub">${fmtEGP(student.outstandingEGP)} due</span>` : `<span class="sub">${fmtEGP(student.paidEGP)} paid</span>`}
       </td>`}
-      ${canEdit ? `<td>
+      <td>
+        <button class="btn ghost small" data-performance="${student.id}">Performance</button>
         ${state.user.role === 'manager'
           ? `<button class="btn danger small" data-remove-student="${student.id}">Remove</button>` : ''}
-      </td>` : ''}
+      </td>
     </tr>`;
 }
 
@@ -2601,6 +2606,101 @@ async function openClassList(course) {
       }
     });
   });
+}
+
+// One student's attendance over time. The system keeps attendance, not marks,
+// so this screen says so instead of showing a grade it does not have.
+async function openPerformance(student) {
+  const data = await api(`/api/students/${student.id}/performance`);
+  const overall = data.overall;
+  const bar = (percent) => `<span class="pbar"><span style="width:${percent === null ? 0 : Math.max(percent, 2)}%"></span></span>`;
+  const shortDateOf = (date) => new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const monthLabel = (month) => {
+    const [year, m] = month.split('-');
+    return new Date(Number(year), Number(m) - 1, 1).toLocaleDateString(undefined, { month: 'short', year: 'numeric' });
+  };
+  openModal({
+    title: `Attendance - ${data.student.name}`,
+    subtitle: `${data.student.code} - ${data.student.grade}`,
+    submitLabel: 'Close',
+    wide: true,
+    body: `
+      <div class="stack">
+        <p class="perf-line">
+          <strong>${overall.percent === null ? 'No session yet' : `${overall.percent}% attendance`}</strong>
+          <span class="sub">attended ${overall.attended} of ${overall.sessions} sessions held &middot; ${overall.missed} missed</span>
+        </p>
+        <table>
+          <thead><tr><th>Course</th><th>Teacher</th><th>Sessions</th><th>Attended</th><th>Missed</th><th>Attendance</th></tr></thead>
+          <tbody>
+            ${data.byCourse.length ? data.byCourse.map((row) => `<tr>
+              <td>${esc(row.name)}</td>
+              <td>${esc(row.teacherName)}</td>
+              <td>${row.sessions}</td>
+              <td>${row.attended}</td>
+              <td>${row.missed}</td>
+              <td>${row.percent === null ? '-' : `${row.percent}%`} ${bar(row.percent)}</td>
+            </tr>`).join('') : '<tr><td colspan="6" class="empty">Not in a course yet.</td></tr>'}
+          </tbody>
+        </table>
+        <div>
+          <p class="muted small">Month by month</p>
+          ${data.monthly.map((row) => `<div class="bar-row">
+            <span class="bar-label">${monthLabel(row.month)}</span>
+            ${bar(row.percent)}
+            <span class="bar-value">${row.sessions ? `${row.attended}/${row.sessions}` : 'no session'}</span>
+          </div>`).join('')}
+        </div>
+        <div>
+          <p class="muted small">Recent sessions</p>
+          <table>
+            <thead><tr><th>Date</th><th>Course</th><th>Topic</th><th></th></tr></thead>
+            <tbody>
+              ${data.recent.length ? data.recent.slice(0, 4).map((row) => `<tr>
+                <td class="nowrap">${esc(shortDateOf(row.date))} <span class="sub">${esc(row.startTime)}</span></td>
+                <td>${esc(row.courseName)}</td>
+                <td>${esc(row.topic || '-')}</td>
+                <td>${row.attended ? '<span class="badge green">attended</span>' : '<span class="badge grey">missed</span>'}</td>
+              </tr>`).join('') : '<tr><td colspan="4" class="empty">No session held yet.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        <p class="hint">${esc(data.note)}</p>
+      </div>`,
+    onSubmit: async () => {},
+  });
+}
+
+// The week as a grid: the repeating course slots, with the dated sessions on top.
+async function renderSchedule() {
+  const { days, weekStart, weekEnd, scope } = await api('/api/schedule/weekly');
+  const shortDate = (date) => new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const entries = days.reduce((total, day) => total + day.items.length, 0);
+  $('#view').innerHTML = `
+    <div class="toolbar">
+      <span class="badge grey">${entries} ${entries === 1 ? 'entry' : 'entries'} this week</span>
+      ${scope === 'my-courses' ? '<span class="badge indigo">My courses only</span>' : ''}
+      <div class="spacer"></div>
+      <span class="sub">${shortDate(weekStart)} to ${shortDate(weekEnd)}</span>
+    </div>
+    <div class="week-grid">
+      ${days.map((day) => `
+        <div class="week-col${day.isToday ? ' today' : ''}">
+          <div class="week-head">
+            <strong>${esc(day.weekday)}</strong>
+            <span>${shortDate(day.date)}</span>
+          </div>
+          ${day.items.length ? day.items.map((item) => `
+            <div class="week-item ${item.kind}">
+              <span class="week-time">${esc(item.startTime || '-')}${item.endTime ? `-${esc(item.endTime)}` : ''}</span>
+              <strong>${esc(item.name)}</strong>
+              <span class="sub">${esc(item.room || 'room to be set')} &middot; ${esc(item.teacherName)}</span>
+              ${item.kind === 'session'
+                ? `<span class="sub">Session &middot; ${item.present} checked in &middot; ${esc(item.status)}</span>`
+                : `<span class="sub">${item.seats.enrolled} / ${item.seats.capacity} seats</span>`}
+            </div>`).join('') : '<div class="week-empty">Free</div>'}
+        </div>`).join('')}
+    </div>`;
 }
 
 async function renderCourses() {
