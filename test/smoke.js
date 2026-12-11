@@ -32,6 +32,19 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const noAuth = await call('/api/students');
   check('no token -> 401', noAuth.status === 401);
 
+  // Logout has to end the session on the server, not only in the browser: the
+  // same token must stop answering afterwards, and the other sessions stay open.
+  const throwaway = (await call('/api/auth/login', { method: 'POST', body: { role: 'secretary', email: 'secretary@center.test', password: 'secretary123' } })).json;
+  check('a second session signs in', (await call('/api/auth/me', { token: throwaway.token })).status === 200);
+  const bye = await call('/api/auth/logout', { method: 'POST', token: throwaway.token });
+  check('logout -> 204', bye.status === 204, String(bye.status));
+  const afterLogout = await call('/api/auth/me', { token: throwaway.token });
+  check('the token is dead on the server after logout -> 401', afterLogout.status === 401, String(afterLogout.status));
+  const stillMine = await call('/api/auth/me', { token: mgr.token });
+  check('signing one session out leaves the other sessions open', stillMine.status === 200);
+  const deadWrite = await call('/api/students', { token: throwaway.token });
+  check('a signed-out token cannot reach a protected screen -> 401', deadWrite.status === 401, String(deadWrite.status));
+
   console.log('\nStudent role');
   const stu = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: 's1001@student.center.test', password: 'student123' } })).json;
   check('student can sign in', !!stu.token && stu.user.role === 'student');
@@ -102,22 +115,42 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const again = await call(`/api/sessions/${open.id}/qr`, { token: mgr.token });
   check('the manager can still see the code the secretary issued', again.status === 200 && again.json.token === token);
   const pub = await call(`/api/public/session/${token}`);
-  check('public session info -> 200 with class list', pub.status === 200 && pub.json.students.length > 0);
-  const enrolled = pub.json.students.map((s) => s.code);
-  const already = new Set(pub.json.alreadyCheckedIn);
-  const fresh = enrolled.find((c) => !already.has(c));
-  const ci = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: fresh } });
-  check('first check-in -> 201', ci.status === 201 && ci.json.attendance.studentCode === fresh, JSON.stringify(ci.json));
-  const dup = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: fresh } });
+  check('public session info -> 200 with the class it belongs to', pub.status === 200 && pub.json.course.name.length > 0, JSON.stringify(pub.json && pub.json.course));
+  check('the page anyone with the QR can read carries no class list',
+    pub.json.students === undefined && pub.json.alreadyCheckedIn === undefined,
+    JSON.stringify(Object.keys(pub.json || {})));
+
+  // The QR says which class this is; it does not say who is holding the phone.
+  const roster = (await call('/api/students', { token: mgr.token })).json.students
+    .filter((s) => s.courses.some((c) => c.id === open.courseId));
+  const present = (await call(`/api/sessions/${open.id}/attendance`, { token: mgr.token })).json.attendance.map((a) => a.studentCode);
+  const candidate = roster.find((s) => !present.includes(s.code));
+  const loginOf = (code) => `${code.replace('-', '').toLowerCase()}@student.center.test`;
+  const candidateToken = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: loginOf(candidate.code), password: 'student123' } })).json.token;
+  check('a student of the class signs in on the phone', !!candidateToken);
+
+  const anon = await call('/api/attendance/checkin', { method: 'POST', body: { token } });
+  check('check-in without a sign-in -> 401', anon.status === 401, String(anon.status));
+  const teacherCheckin = await call('/api/attendance/checkin', { method: 'POST', token: tea.token, body: { token } });
+  check('a teacher cannot check in as a student -> 403', teacherCheckin.status === 403, String(teacherCheckin.status));
+  const noQr = await call('/api/attendance/checkin', { method: 'POST', token: candidateToken, body: {} });
+  check('check-in without the QR token -> 400', noQr.status === 400, String(noQr.status));
+  const ci = await call('/api/attendance/checkin', { method: 'POST', token: candidateToken, body: { token } });
+  check('the signed-in student checks in -> 201', ci.status === 201 && ci.json.attendance.studentCode === candidate.code, JSON.stringify(ci.json));
+  const dup = await call('/api/attendance/checkin', { method: 'POST', token: candidateToken, body: { token } });
   check('second check-in -> 409', dup.status === 409);
-  const other = (await call('/api/students', { token: mgr.token })).json.students.find((s) => s.courseId !== open.courseId);
-  const notEnrolled = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: other.code } });
-  check('student of another course -> 403', notEnrolled.status === 403);
-  const unknown = await call('/api/attendance/checkin', { method: 'POST', body: { token: 'nope', studentCode: fresh } });
+  const spoofCode = roster.find((s) => s.code !== candidate.code).code;
+  const spoof = await call('/api/attendance/checkin', { method: 'POST', token: candidateToken, body: { token, studentCode: spoofCode } });
+  check('naming a classmate in the body -> 403', spoof.status === 403, JSON.stringify(spoof.json));
+  const outsider = (await call('/api/students', { token: mgr.token })).json.students.find((s) => !s.courses.some((c) => c.id === open.courseId));
+  const outsiderToken = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: loginOf(outsider.code), password: 'student123' } })).json.token;
+  const notEnrolled = await call('/api/attendance/checkin', { method: 'POST', token: outsiderToken, body: { token } });
+  check('student of another course -> 403', notEnrolled.status === 403, String(notEnrolled.status));
+  const unknown = await call('/api/attendance/checkin', { method: 'POST', token: candidateToken, body: { token: 'nope' } });
   check('unknown token -> 404', unknown.status === 404);
   const close = await call(`/api/sessions/${open.id}/close`, { method: 'POST', token: mgr.token });
   check('close session -> 200', close.status === 200 && close.json.session.status === 'closed');
-  const afterClose = await call('/api/attendance/checkin', { method: 'POST', body: { token, studentCode: enrolled.find((c) => c !== fresh) } });
+  const afterClose = await call('/api/attendance/checkin', { method: 'POST', token: candidateToken, body: { token } });
   check('check-in after close -> 410', afterClose.status === 410);
   const expiredInfo = await call(`/api/public/session/${token}`);
   check('public page after close -> 410', expiredInfo.status === 410);
@@ -281,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 36 requirements and a route table', meta.requirements.length === 36 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 37 requirements and a route table', meta.requirements.length === 37 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -289,8 +322,34 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const wrongMethod = await call('/api/students', { method: 'PUT' , token: mgr.token});
   check('wrong method -> 405 or 400', [405, 400].includes(wrongMethod.status), String(wrongMethod.status));
 
+  console.log('\nStudent codes');
+  const all = (await call('/api/students', { token: mgr.token })).json.students;
+  const codes = all.map((s) => s.code);
+  check('every student code on file is unique', new Set(codes).size === codes.length, codes.join(', '));
+  check('the codes the centre already issued are untouched (S-1001 ... S-1014)',
+    codes.includes('S-1001') && codes.includes('S-1003') && codes.includes('S-1014'), codes.join(', '));
+  const victim = all.find((s) => s.code === 'S-1003');
+  const gone = await call(`/api/students/${victim.id}`, { method: 'DELETE', token: mgr.token });
+  check('removing a student from the middle of the list -> 204', gone.status === 204, String(gone.status));
+  const madeA = await call('/api/students', { method: 'POST', token: sec.token, body: {
+    name: 'Code Test A', grade: 'Grade 12', phone: '0100 000 1111', email: 'code.a@student.center.test',
+    parentName: 'Code Parent', parentPhone: '0100 000 1112', courseId: 'CRS-0001' } });
+  check('a registration after a removal -> 201', madeA.status === 201, JSON.stringify(madeA.json));
+  check('it does not take the removed student\'s live code', madeA.json.student.code !== 'S-1003', madeA.json.student.code);
+  check('its code continues from the highest on file', madeA.json.student.code === 'S-1015', madeA.json.student.code);
+  const madeB = await call('/api/students', { method: 'POST', token: sec.token, body: {
+    name: 'Code Test B', grade: 'Grade 12', phone: '0100 000 1113', email: 'code.b@student.center.test',
+    parentName: 'Code Parent', parentPhone: '0100 000 1114', courseId: 'CRS-0001' } });
+  check('the next registration gets the next code', madeB.json.student.code === 'S-1016', madeB.json.student.code);
+  const finalList = (await call('/api/students', { token: mgr.token })).json.students;
+  check('no two students share a code after a removal',
+    new Set(finalList.map((s) => s.code)).size === finalList.length, finalList.map((s) => s.code).join(', '));
+  check('nobody took the removed student\'s code',
+    finalList.filter((s) => s.code === 'S-1003').length === 0, finalList.map((s) => s.code).join(', '));
+
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
 })();
+
 
 
