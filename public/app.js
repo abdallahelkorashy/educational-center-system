@@ -724,13 +724,15 @@ async function loadSessionPanel(sessionId) {
       </div>
       <div class="card-body tight">
         <table>
-          <thead><tr><th>Student</th><th>Code</th><th>Checked in at</th><th>Method</th><th>Fees</th></tr></thead>
+          <thead><tr><th>Student</th><th>Code</th><th>Checked in at</th><th>Method</th><th>Fees</th>${state.user.role === 'teacher' ? '' : '<th></th>'}</tr></thead>
           <tbody id="attendance-body">
             ${attendanceRowHtml(data.attendance)}
           </tbody>
         </table>
       </div>
     </div>`;
+
+  bindAttendanceCorrections(sessionId);
 
   const regen = $('#regen-qr');
   if (regen) {
@@ -761,8 +763,57 @@ async function loadSessionPanel(sessionId) {
   }
 }
 
+// Correcting a check-in: the wrong student, the wrong time, or a record that
+// should not exist at all. Both write to the audit table on the server.
+function bindAttendanceCorrections(sessionId) {
+  $$('[data-fix-attendance]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const when = new Date(button.dataset.when);
+      const local = new Date(when.getTime() - when.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+      openModal({
+        title: 'Correct this check-in',
+        subtitle: 'Change the time, the method, or move it to the student it belongs to.',
+        submitLabel: 'Save correction',
+        body: `
+          <div class="form-grid">
+            <div class="field"><label>Checked in at</label><input class="input" type="datetime-local" name="checkedInAt" value="${local}"></div>
+            <div class="field"><label>Method</label>
+              <select class="input" name="method">
+                <option value="qr" ${button.dataset.method === 'qr' ? 'selected' : ''}>QR scan</option>
+                <option value="manual" ${button.dataset.method === 'manual' ? 'selected' : ''}>Entered by hand</option>
+              </select>
+            </div>
+          </div>
+          <div class="note-line">The change is stored with your name and the time, like every other change.</div>`,
+        onSubmit: async (form) => {
+          const data = Object.fromEntries(form.entries());
+          await api(`/api/attendance/${button.dataset.fixAttendance}`, {
+            method: 'PUT',
+            body: { checkedInAt: new Date(data.checkedInAt).toISOString(), method: data.method },
+          });
+          toast('Check-in corrected.', 'success');
+          await loadSessionPanel(sessionId);
+        },
+      });
+    });
+  });
+
+  $$('[data-drop-attendance]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      if (!confirm(`Delete the check-in of ${button.dataset.name}? The attendance is removed from the record.`)) return;
+      try {
+        await api(`/api/attendance/${button.dataset.dropAttendance}`, { method: 'DELETE' });
+        toast('Check-in deleted.');
+        await loadSessionPanel(sessionId);
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    });
+  });
+}
+
 function attendanceRowHtml(rows) {
-  if (!rows.length) return '<tr><td colspan="5" class="empty">Nobody has checked in yet.</td></tr>';
+  if (!rows.length) return `<tr><td colspan="${state.user.role === 'teacher' ? 5 : 6}" class="empty">Nobody has checked in yet.</td></tr>`;
   return rows.map((row) => `
     <tr>
       <td><strong>${esc(row.studentName)}</strong></td>
@@ -770,6 +821,10 @@ function attendanceRowHtml(rows) {
       <td>${fmtTime(row.checkedInAt)}</td>
       <td><span class="badge grey">${esc(row.method)}</span></td>
       <td>${row.feeWarning ? '<span class="badge amber">Fees due</span>' : '<span class="badge green">Clear</span>'}</td>
+      ${state.user.role === 'teacher' ? '' : `<td>
+        <button class="btn ghost small" data-fix-attendance="${row.id}" data-student="${row.studentId}" data-when="${esc(row.checkedInAt)}" data-method="${esc(row.method)}">Edit</button>
+        <button class="btn danger small" data-drop-attendance="${row.id}" data-name="${esc(row.studentName)}">Delete</button>
+      </td>`}
     </tr>`).join('');
 }
 
