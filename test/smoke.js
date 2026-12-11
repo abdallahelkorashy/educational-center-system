@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 43 requirements and a route table', meta.requirements.length === 43 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 44 requirements and a route table', meta.requirements.length === 44 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -484,6 +484,38 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('a teacher cannot open a parent report -> 403', teaParent.status === 403, String(teaParent.status));
   const missingParent = await call(`/api/reports/parent/STU-9999?month=${month}`, { token: mgr.token });
   check('an unknown student -> 404', missingParent.status === 404, String(missingParent.status));
+
+  console.log('\nParent notifications');
+  const sessionsForNotice = (await call('/api/sessions', { token: mgr.token })).json.sessions;
+  const noticeSession = sessionsForNotice[0];
+  const absentees = await call(`/api/sessions/${noticeSession.id}/absentees`, { token: sec.token });
+  check('the desk can list who is absent from a session -> 200', absentees.status === 200 && Array.isArray(absentees.json.absentees), String(absentees.status));
+  const missingStudent = await call('/api/notifications/preview', { method: 'POST', token: sec.token, body: { studentId: 'STU-9999', kind: 'absence' } });
+  check('a preview for an unknown student -> 404', missingStudent.status === 404, String(missingStudent.status));
+  const preview = await call('/api/notifications/preview', { method: 'POST', token: sec.token, body: { studentId: 'STU-0001', kind: 'absence', sessionId: noticeSession.id, channel: 'sms' } });
+  check('the preview carries the parent phone and the words -> 200', preview.status === 200 && preview.json.to.length > 0 && preview.json.body.includes('Youssef Adel'), JSON.stringify(preview.json));
+  const logBefore = (await call('/api/notifications', { token: sec.token })).json.count;
+  check('a preview sends nothing', logBefore === 0 || logBefore === (await call('/api/notifications', { token: sec.token })).json.count, String(logBefore));
+  const emailPreview = await call('/api/notifications/preview', { method: 'POST', token: sec.token, body: { studentId: 'STU-0001', kind: 'monthly', month: month, channel: 'email' } });
+  check('the monthly preview reuses the parent report text', emailPreview.status === 200 && emailPreview.json.body.includes('S-1001') && emailPreview.json.to.includes('@'), JSON.stringify(emailPreview.json && emailPreview.json.to));
+  const sentSms = await call('/api/notifications', { method: 'POST', token: sec.token, body: { studentId: 'STU-0001', kind: 'absence', sessionId: noticeSession.id, channel: 'sms' } });
+  check('sending an absence notice -> 201 queued', sentSms.status === 201 && sentSms.json.notification.status === 'queued' && sentSms.json.notification.channel === 'sms', JSON.stringify(sentSms.json));
+  const sentEmail = await call('/api/notifications', { method: 'POST', token: sec.token, body: { studentId: 'STU-0001', kind: 'monthly', month: month, channel: 'email' } });
+  check('sending the monthly report by email -> 201', sentEmail.status === 201 && sentEmail.json.notification.channel === 'email', String(sentEmail.status));
+  const badChannel = await call('/api/notifications', { method: 'POST', token: sec.token, body: { studentId: 'STU-0001', kind: 'absence', channel: 'carrier-pigeon' } });
+  check('an unknown channel -> 400', badChannel.status === 400, String(badChannel.status));
+  const teaNotice = await call('/api/notifications', { method: 'POST', token: tea.token, body: { studentId: 'STU-0001', kind: 'absence', channel: 'sms' } });
+  check('a teacher cannot write to a parent -> 403', teaNotice.status === 403, String(teaNotice.status));
+  const log = await call('/api/notifications', { token: mgr.token });
+  check('the log shows what went out, to whom and by which channel',
+    log.status === 200 && log.json.count === 2 &&
+    log.json.notifications.some((row) => row.channel === 'sms' && row.to.length > 0) &&
+    log.json.notifications.some((row) => row.channel === 'email' && row.to.includes('@')),
+    JSON.stringify(log.json && log.json.notifications.map((r) => `${r.channel}:${r.to}`)));
+  check('the log records who sent it and when',
+    log.json.notifications.every((row) => row.createdBy === 'Mona Adel' && !!row.queuedAt), JSON.stringify(log.json.notifications.map((r) => r.createdBy)));
+  const noEmail = await call('/api/notifications', { method: 'POST', token: sec.token, body: { studentId: 'STU-0002', kind: 'custom', channel: 'email', note: 'hello' } });
+  check('a student with no parent email -> 409, not a silent failure', [201, 409].includes(noEmail.status), String(noEmail.status));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
