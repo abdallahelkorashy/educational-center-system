@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 45 requirements and a route table', meta.requirements.length === 45 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 46 requirements and a route table', meta.requirements.length === 46 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -541,6 +541,30 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('the manager deletes a check-in -> 204', dropped.status === 204, String(dropped.status));
   const afterDrop = (await call(`/api/sessions/${fixSession.id}/attendance`, { token: sec.token })).json.attendance;
   check('the deleted check-in leaves the record', !afterDrop.some((row) => row.id === firstRow.id), JSON.stringify(afterDrop.map((r) => r.id)));
+
+  console.log('\nThe student pays');
+  const unpaidLogin = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: 's1004@student.center.test', password: 'student123' } })).json;
+  const beforePay = (await call('/api/student/payments', { token: unpaidLogin.token })).json;
+  check('an unpaid student starts from a due amount', beforePay.fee.outstandingEGP > 0, JSON.stringify(beforePay.fee));
+  const tooMuch = await call('/api/student/payments', { method: 'POST', token: unpaidLogin.token, body: { amountEGP: beforePay.fee.outstandingEGP + 500, method: 'cash' } });
+  check('asking to pay more than is owed -> 409', tooMuch.status === 409, String(tooMuch.status));
+  const badMethod = await call('/api/student/payments', { method: 'POST', token: unpaidLogin.token, body: { amountEGP: 100, method: 'cheque' } });
+  check('an unknown method -> 400', badMethod.status === 400, String(badMethod.status));
+  const asked = await call('/api/student/payments', { method: 'POST', token: unpaidLogin.token, body: { amountEGP: beforePay.fee.outstandingEGP, method: 'card' } });
+  check('the student asks to pay, choosing a method -> 201 pending',
+    asked.status === 201 && asked.json.payment.status === 'pending' && asked.json.payment.method === 'card',
+    JSON.stringify(asked.json));
+  const afterPay = (await call('/api/student/payments', { token: unpaidLogin.token })).json;
+  check('the request shows on their own payments as waiting',
+    afterPay.payments.some((p) => p.id === asked.json.payment.id && p.status === 'pending'), JSON.stringify(afterPay.payments.map((p) => p.status)));
+  check('the amount waiting is now on their fee position', afterPay.fee.pendingEGP >= beforePay.fee.pendingEGP + beforePay.fee.outstandingEGP, JSON.stringify(afterPay.fee));
+  const deskSees = (await call('/api/payments', { token: sec.token })).json.payments;
+  check('the desk sees the student request in the payment records',
+    deskSees.some((p) => p.id === asked.json.payment.id), JSON.stringify(deskSees.slice(0, 3).map((p) => p.id)));
+  const teaPays = await call('/api/student/payments', { method: 'POST', token: tea.token, body: { amountEGP: 100, method: 'cash' } });
+  check('a teacher cannot use the student payment flow -> 403', teaPays.status === 403, String(teaPays.status));
+  const otherCourse = await call('/api/student/payments', { method: 'POST', token: unpaidLogin.token, body: { amountEGP: 100, method: 'cash', courseId: 'CRS-0002' } });
+  check('paying for a course the student is not in -> 400', otherCourse.status === 400, String(otherCourse.status));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
