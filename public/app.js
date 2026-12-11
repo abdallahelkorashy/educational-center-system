@@ -1810,7 +1810,11 @@ $$('.nav-item').forEach((item) => {
 });
 
 $('#login-form').addEventListener('submit', doLogin);
-$('#logout-btn').addEventListener('click', () => signOut());
+$('#logout-btn').addEventListener('click', () => {
+  // The document asks for a confirmation before signing out: the session ends
+  // on the server, so there is no way back into the screen without the password.
+  if (confirm('Sign out now? Your session ends on the server as well.')) signOut();
+});
 window.addEventListener('hashchange', () => { if (state.user) renderRoute(); });
 
 $('#today-label').textContent = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
@@ -1820,5 +1824,6 @@ initTheme();
   const restored = await restoreSession();
   if (restored) await renderRoute();
 })();
+
 
 
