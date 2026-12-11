@@ -25,6 +25,7 @@ connection, no `npm install`.
 | **Payments** | One screen, three money views: the **teacher** sees their own account with the centre (what their lessons collected, their share, what they still owe); the **secretary** sees the lesson money, the centre's share, who still has to pay, and accepts or refuses the students' course requests; the **manager** sees what the teachers pay the centre (the expenses) and approves the payments students made. |
 | **Student dashboard** | The student's own screen: how many courses they are in, their absences and attendance rate, what this month costs and what is still due, their payment history, their attendance session by session, and their next class. |
 | **Courses** | The student's second tab: every course at the centre, with the ones they are in marked, and a button to ask for the rest. |
+| **Staff & accounts** | The manager's screen for every login at the centre: create an account for any role, change a role, switch one off, reset a password, delete one. The password is shown once when it is made. |
 | **Traceability** | Every requirement from the document mapped to the endpoint and the screen that carry it, the full API list with methods and status codes, and the daily backups on disk. |
 
 Roles are enforced on the server, not by hiding menu items:
@@ -167,7 +168,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             128 checks against a running server (see below)
+  smoke.js             154 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -300,6 +301,12 @@ file, not the API.
   as an open question; this is the answer the demo takes.
 - Every payment, check-in and session change is written to `audit` with the user and the
   time, and the dashboard shows the latest entries.
+- **A student registered at the desk gets a login.** `POST /api/students` creates the account too
+  (`S-1015` -> `s1015@student.center.test`) with a generated password shown once to the secretary;
+  removing the student removes the login with it.
+- **Accounts are managed, not seeded.** Only the manager reaches `/api/users`. The last active
+  manager cannot be switched off or deleted, a teacher who still teaches a course cannot be
+  deleted, and switching an account off or resetting its password ends its open sessions.
 - The database is copied to `data/backups/db-YYYY-MM-DD.json` once a day.
 
 ---
@@ -336,7 +343,9 @@ endpoints, student creation and deletion, the QR cycle (manager and teacher refu
 issues, check in → duplicate → close → refused), payments and approvals, the three money views
 per role, the teacher's refusals, the course request cycle (ask → secretary accepts → enrolled,
 refuse, and the full-room check), the check-in identity rules, the student-code rules, the
-dashboard, and the metadata endpoints. 128 checks, all passing.
+dashboard, the account and role rules (create, change a role, reset a password, switch off,
+delete, and the student login created at registration), and the metadata endpoints. 154 checks,
+all passing.
 
 ## 7. What this demo does not cover
 
@@ -356,6 +365,24 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 2 (part one): accounts and roles
+
+The audit's first two gaps: the centre could not create a staff account, change a role or reset a
+password, and a student registered at the desk had no login at all.
+
+1. **Accounts are managed from the app.** `GET/POST /api/users`, `PUT /api/users/:id`,
+   `DELETE /api/users/:id` and `POST /api/users/:id/password`, all manager-only, behind a new
+   **Staff & accounts** screen: create an account for any of the four roles, change a role,
+   switch an account off, reset a password, delete one. A generated password is shown once.
+2. **A student the secretary registers gets a working login.** The account is created with the
+   student, the password is shown once in the same step, and the login goes when the student goes.
+3. **Guards**: the last active manager cannot be deleted or switched off, a teacher who still
+   teaches a course cannot be deleted, and switching off an account or resetting a password ends
+   that account's open sessions.
+4. **Traceability**: R38 (accounts and roles) and R39 (password reset and the student login), plus
+   the new screen.
+5. **The smoke test grew from 128 to 154 checks.**
 
 ### 11 December 2026, third round (after the use-case audit)
 
