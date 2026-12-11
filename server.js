@@ -214,6 +214,46 @@ function publicUser(user) {
   return { id: user.id, name: user.name, email: user.email, role: user.role };
 }
 
+// Student codes: S-1001, S-1002, ... The number comes from the highest code on
+// file, never from the number of students. Removing a student from the middle
+// of the list must not hand that live code to the next registration, so a code
+// is unique, and a code that was ever issued is never given to anyone else.
+function nextStudentCode() {
+  let highest = 1000;
+  for (const student of store.all('students')) {
+    const match = String(student.code || '').match(/^S-(\d+)$/);
+    if (match) highest = Math.max(highest, Number(match[1]));
+  }
+  const taken = new Set(store.all('students').map((student) => String(student.code || '').toUpperCase()));
+  let candidate = highest + 1;
+  while (taken.has(`S-${candidate}`)) candidate += 1;
+  return `S-${candidate}`;
+}
+
+// A session row per sign-in. The token carries its jti; a token whose session
+// row is revoked stops working, which is what makes logout end the session on
+// the server and not only in the browser tab.
+function openSession(user, token, req) {
+  const payload = auth.readToken(token);
+  const row = {
+    id: store.nextId('userSessions', 'USN'),
+    jti: payload.jti,
+    userId: user.id,
+    role: user.role,
+    createdAt: nowIso(),
+    expiresAt: new Date(payload.exp * 1000).toISOString(),
+    revokedAt: null,
+    address: (req && req.socket && req.socket.remoteAddress) || '',
+  };
+  store.insert('userSessions', row);
+  return row;
+}
+
+function sessionOf(jti) {
+  if (!jti) return null;
+  return store.find('userSessions', (row) => row.jti === jti) || null;
+}
+
 // BR: every significant action is stored with the user and the time.
 function audit(actorId, action, entity, entityId, detail) {
   store.insert('audit', {
@@ -431,8 +471,9 @@ route('POST', '/api/auth/login', {
     fail(401, 'Invalid email or password.');
   }
   const token = auth.createToken({ sub: user.id, role: user.role, name: user.name });
+  const session = openSession(user, token, ctx.req);
   audit(user.id, 'auth.login', 'users', user.id, `${user.name} signed in as ${user.role}`);
-  return { status: 200, body: { token, user: publicUser(user) } };
+  return { status: 200, body: { token, user: publicUser(user), sessionId: session.id } };
 });
 
 route('POST', '/api/auth/logout', {
@@ -442,6 +483,11 @@ route('POST', '/api/auth/logout', {
   requirements: ['R3'],
   codes: '204 No Content, 401 Unauthorized',
 }, async (ctx) => {
+  // The token stays signed and unexpired, so the server has to remember that
+  // this session is over: the row it was issued with is marked revoked and
+  // every later request with that token answers 401.
+  const session = sessionOf(ctx.user.sessionJti);
+  if (session) store.update('userSessions', session.id, { revokedAt: nowIso(), endedBy: ctx.user.id });
   audit(ctx.user.id, 'auth.logout', 'users', ctx.user.id, `${ctx.user.name} signed out`);
   return { status: 204 };
 });
@@ -511,7 +557,7 @@ route('POST', '/api/students', {
 
   const student = store.insert('students', {
     id: store.nextId('students', 'STU'),
-    code: `S-${1001 + store.all('students').length}`,
+    code: nextStudentCode(),
     name: String(body.name).trim(),
     grade: String(body.grade).trim(),
     phone: String(body.phone).trim(),
@@ -758,7 +804,7 @@ route('GET', '/api/sessions/:id/attendance', {
 
 route('GET', '/api/public/session/:token', {
   roles: 'public',
-  summary: 'Session details and the class list for the check-in page',
+  summary: 'Which class a QR code belongs to, for the check-in page',
   screen: 'Check-in page (mobile)',
   requirements: ['R9', 'R10'],
   codes: '200 OK, 404 Not Found, 410 Gone',
@@ -770,29 +816,38 @@ route('GET', '/api/public/session/:token', {
     fail(410, 'This QR code has expired. Ask the teacher for the new one.');
   }
   const course = store.byId('courses', session.courseId);
+  // The class list is not on this page any more: the token is on a projector,
+  // so anyone in the street could read it. Who is checking in is decided by the
+  // student's own sign-in, and the page only needs to know which class this is.
   return {
     status: 200,
     body: {
       session: sessionView(session),
       course: { id: course.id, name: course.name, subject: course.subject, room: session.room },
-      students: store
-        .where('students', (s) => s.active && activeCourseIds(s).includes(session.courseId))
-        .map((s) => ({ code: s.code, name: s.name, grade: s.grade }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-      alreadyCheckedIn: attendanceRows(session.id).map((row) => row.studentCode),
+      checkedIn: attendanceRows(session.id).length,
     },
   };
 });
 
 route('POST', '/api/attendance/checkin', {
-  roles: 'public',
-  summary: 'Record one student\'s attendance from the QR code',
+  // Change requested in the audit: the page used to list the class and trust
+  // whichever name was tapped, so one phone could mark a friend present. The
+  // student signs in (one tap once the phone remembers them) and the server
+  // takes the identity from that session, never from the request body.
+  roles: ['student'],
+  summary: 'Record the signed-in student\'s attendance from the QR code',
   screen: 'Check-in page (mobile)',
-  requirements: ['R9', 'R10', 'R11', 'R12', 'R17'],
-  codes: '201 Created, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict, 410 Gone',
+  requirements: ['R9', 'R10', 'R11', 'R12', 'R17', 'R37'],
+  codes: '201 Created, 400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found, 409 Conflict, 410 Gone',
 }, async (ctx) => {
-  const { token, studentCode } = ctx.body;
-  if (!token || !studentCode) fail(400, 'The QR token and the student code are both required.');
+  const student = currentStudent(ctx.user);
+  const { token, studentCode } = ctx.body || {};
+  if (!token) fail(400, 'The QR token is required.');
+  // A body that names somebody else is refused instead of ignored, so a caller
+  // cannot think it checked in a classmate.
+  if (studentCode && String(studentCode).trim().toLowerCase() !== String(student.code).toLowerCase()) {
+    fail(403, 'This check-in belongs to the signed-in student. Sign in as yourself to check in.');
+  }
 
   const session = store.find('sessions', (s) => s.qrToken === String(token));
   if (!session) fail(404, 'This QR code is not recognised.');
@@ -800,9 +855,6 @@ route('POST', '/api/attendance/checkin', {
   if (session.qrExpiresAt && new Date(session.qrExpiresAt).getTime() < Date.now()) {
     fail(410, 'This QR code has expired. Ask the teacher for the new one.');
   }
-
-  const student = store.find('students', (s) => s.code.toLowerCase() === String(studentCode).trim().toLowerCase() && s.active);
-  if (!student) fail(404, 'That student code was not found.');
 
   // BR: a student can only attend a class they are enrolled in.
   if (!isEnrolled(student, session.courseId)) {
@@ -825,7 +877,7 @@ route('POST', '/api/attendance/checkin', {
     studentId: student.id,
     checkedInAt: nowIso(),
     method: 'qr',
-    recordedBy: 'self',
+    recordedBy: ctx.user.id,
     feeWarning,
   });
   audit(student.id, 'attendance.checkin', 'attendance', record.id,
@@ -1680,10 +1732,17 @@ function authenticate(req) {
   const match = header.match(/^Bearer\s+(.+)$/i);
   if (!match) return null;
   const payload = auth.readToken(match[1]);
-  if (!payload) return null;
+  if (!payload || !payload.jti) return null;
+  // A token is only good while the session it was issued with is open. That is
+  // what logout changes, and it is checked on every request.
+  const session = sessionOf(payload.jti);
+  if (!session || session.revokedAt) return null;
+  if (new Date(session.expiresAt).getTime() < Date.now()) return null;
   const user = store.byId('users', payload.sub);
   if (!user || !user.active) return null;
-  return user;
+  // The session id travels with the user for the handlers that need it
+  // (logout), without touching the stored user row.
+  return { ...user, sessionId: session.id, sessionJti: payload.jti };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1774,5 +1833,6 @@ server.listen(PORT, () => {
   console.log('  Press Ctrl+C to stop.');
   console.log('');
 });
+
 
 
