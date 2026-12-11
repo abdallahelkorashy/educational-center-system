@@ -1137,6 +1137,73 @@ route('POST', '/api/attendance/checkin', {
   };
 });
 
+// --- Correcting an attendance record -------------------------------------
+// A check-in can be wrong: the wrong student, the wrong time, a manual entry.
+// The desk and the manager can correct or remove one, and the correction is
+// written to the audit table like every other change.
+
+route('PUT', '/api/attendance/:id', {
+  roles: ['manager', 'secretary'],
+  summary: 'Correct an attendance record (time, method or the student it belongs to)',
+  screen: 'Attendance',
+  requirements: ['R45'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const record = store.byId('attendance', ctx.params.id);
+  if (!record) fail(404, 'Attendance record not found.');
+  const session = store.byId('sessions', record.sessionId);
+  const patch = {};
+  if (ctx.body.studentId !== undefined && String(ctx.body.studentId) !== record.studentId) {
+    const student = store.byId('students', String(ctx.body.studentId));
+    if (!student) fail(404, 'Student not found.');
+    if (!isEnrolled(student, record.sessionId ? session.courseId : '')) {
+      fail(403, 'That student is not enrolled in this course.');
+    }
+    const clash = store.find('attendance', (a) => a.sessionId === record.sessionId &&
+      a.studentId === student.id && a.id !== record.id);
+    if (clash) fail(409, 'That student already has a record for this session.', { attendanceId: clash.id });
+    patch.studentId = student.id;
+  }
+  if (ctx.body.checkedInAt !== undefined) {
+    const when = new Date(String(ctx.body.checkedInAt));
+    if (Number.isNaN(when.getTime())) fail(400, 'That is not a date and time.', { fields: ['checkedInAt'] });
+    patch.checkedInAt = when.toISOString();
+  }
+  if (ctx.body.method !== undefined) {
+    const methods = ['qr', 'manual'];
+    if (!methods.includes(String(ctx.body.method))) fail(400, `The method must be one of: ${methods.join(', ')}.`, { fields: ['method'] });
+    patch.method = String(ctx.body.method);
+  }
+  if (ctx.body.feeWarning !== undefined) patch.feeWarning = Boolean(ctx.body.feeWarning);
+  if (!Object.keys(patch).length) fail(400, 'Nothing to change.', { fields: ['checkedInAt', 'method', 'studentId'] });
+  patch.correctedBy = ctx.user.id;
+  patch.correctedAt = nowIso();
+  const updated = store.update('attendance', record.id, patch);
+  const student = store.byId('students', updated.studentId);
+  audit(ctx.user.id, 'attendance.corrected', 'attendance', updated.id,
+    `${student ? student.name : updated.studentId} check-in in ${record.sessionId} corrected`);
+  return {
+    status: 200,
+    body: { attendance: attendanceRows(record.sessionId).find((row) => row.id === updated.id) },
+  };
+});
+
+route('DELETE', '/api/attendance/:id', {
+  roles: ['manager', 'secretary'],
+  summary: 'Delete a wrong attendance record',
+  screen: 'Attendance',
+  requirements: ['R45'],
+  codes: '204 No Content, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const record = store.byId('attendance', ctx.params.id);
+  if (!record) fail(404, 'Attendance record not found.');
+  const student = store.byId('students', record.studentId);
+  store.remove('attendance', record.id);
+  audit(ctx.user.id, 'attendance.deleted', 'attendance', record.id,
+    `${student ? student.name : record.studentId} check-in in ${record.sessionId} deleted`);
+  return { status: 204 };
+});
+
 // --- Payments -------------------------------------------------------------
 
 route('GET', '/api/payments', {
