@@ -880,6 +880,7 @@ route('GET', '/api/courses', {
           return {
             ...c,
             teacherName: userName(c.teacherId),
+            active: c.active !== false,
             students: seats.enrolled,
             capacity: seats.capacity,
             seatsLeft: seats.seatsLeft,
@@ -887,6 +888,115 @@ route('GET', '/api/courses', {
         }),
     },
   };
+});
+
+// --- Courses: the manager's own editor -----------------------------------
+// The three courses used to be seed data with a read-only API, so the manager
+// could not add a course, set its fee or change its capacity, which the
+// document gives him as a core job.
+
+function coursePayload(body, existing) {
+  const patch = {};
+  if (body.name !== undefined) patch.name = String(body.name).trim();
+  if (body.subject !== undefined) patch.subject = String(body.subject).trim();
+  if (body.level !== undefined) patch.level = String(body.level).trim();
+  if (body.room !== undefined) patch.room = String(body.room).trim();
+  if (body.schedule !== undefined) patch.schedule = String(body.schedule).trim();
+  if (body.teacherId !== undefined) {
+    const teacher = store.byId('users', String(body.teacherId));
+    if (!teacher || teacher.role !== 'teacher' || teacher.active === false) {
+      fail(400, 'The teacher has to be an active teaching account.', { fields: ['teacherId'] });
+    }
+    patch.teacherId = teacher.id;
+  }
+  if (body.feeEGP !== undefined) {
+    const fee = Number(body.feeEGP);
+    if (!Number.isFinite(fee) || fee <= 0) fail(400, 'The monthly fee must be a number greater than zero.', { fields: ['feeEGP'] });
+    patch.feeEGP = fee;
+  }
+  if (body.capacity !== undefined) {
+    const capacity = Number(body.capacity);
+    if (!Number.isFinite(capacity) || capacity < 1) fail(400, 'The capacity must be at least one seat.', { fields: ['capacity'] });
+    patch.capacity = Math.round(capacity);
+  }
+  if (body.centerSharePercent !== undefined) {
+    const percent = Number(body.centerSharePercent);
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+      fail(400, 'The centre share must be between 0 and 100.', { fields: ['centerSharePercent'] });
+    }
+    patch.centerSharePercent = percent;
+  }
+  if (body.active !== undefined) patch.active = Boolean(body.active);
+  if (!existing) {
+    const required = ['name', 'subject', 'level', 'teacherId', 'room', 'feeEGP'];
+    const missing = required.filter((field) => !String(body[field] === undefined ? '' : body[field]).trim());
+    if (missing.length) {
+      fail(400, `Missing required field${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}.`, { fields: missing });
+    }
+  }
+  return patch;
+}
+
+route('POST', '/api/courses', {
+  roles: ['manager'],
+  summary: 'Create a course (manager only)',
+  screen: 'Courses',
+  requirements: ['R48'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden',
+}, async (ctx) => {
+  const patch = coursePayload(ctx.body, null);
+  const course = store.insert('courses', {
+    id: store.nextId('courses', 'CRS'),
+    name: patch.name,
+    subject: patch.subject,
+    level: patch.level,
+    teacherId: patch.teacherId,
+    room: patch.room,
+    schedule: patch.schedule || '',
+    feeEGP: patch.feeEGP,
+    centerSharePercent: patch.centerSharePercent === undefined ? 30 : patch.centerSharePercent,
+    capacity: patch.capacity === undefined ? 20 : patch.capacity,
+    active: true,
+    createdAt: nowIso(),
+  });
+  audit(ctx.user.id, 'course.created', 'courses', course.id, `${course.name} created`);
+  return { status: 201, body: { course: { ...course, teacherName: userName(course.teacherId) } } };
+});
+
+route('PUT', '/api/courses/:id', {
+  roles: ['manager'],
+  summary: 'Edit a course: name, teacher, room, slot, fee, capacity or the centre share',
+  screen: 'Courses',
+  requirements: ['R48'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const course = store.byId('courses', ctx.params.id);
+  if (!course) fail(404, 'Course not found.');
+  const patch = coursePayload(ctx.body, course);
+  if (!Object.keys(patch).length) fail(400, 'Nothing to change.', { fields: ['name', 'feeEGP', 'capacity'] });
+  const updated = store.update('courses', course.id, patch);
+  audit(ctx.user.id, 'course.updated', 'courses', course.id, `${updated.name} updated`);
+  return { status: 200, body: { course: { ...updated, teacherName: userName(updated.teacherId) } } };
+});
+
+route('DELETE', '/api/courses/:id', {
+  roles: ['manager'],
+  summary: 'Delete a course that has no students and no sessions',
+  screen: 'Courses',
+  requirements: ['R48'],
+  codes: '204 No Content, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const course = store.byId('courses', ctx.params.id);
+  if (!course) fail(404, 'Course not found.');
+  const students = enrolledStudents(course.id).length;
+  const sessions = store.where('sessions', (s) => s.courseId === course.id).length;
+  if (students || sessions) {
+    fail(409, `${course.name} has ${students} student${students === 1 ? '' : 's'} and ${sessions} session${sessions === 1 ? '' : 's'} on file. `
+      + 'Switch it off instead of deleting it, so the records stay.', { students, sessions });
+  }
+  store.remove('courses', course.id);
+  audit(ctx.user.id, 'course.deleted', 'courses', course.id, `${course.name} deleted`);
+  return { status: 204 };
 });
 
 // --- Sessions and QR attendance ------------------------------------------
