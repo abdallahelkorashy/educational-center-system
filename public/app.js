@@ -23,9 +23,9 @@ const DEMO = {
 };
 
 const NAV_BY_ROLE = {
-  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/finance', '#/reports', '#/notifications', '#/staff', '#/traceability'],
-  secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/reports', '#/notifications', '#/traceability'],
-  teacher: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/reports', '#/traceability'],
+  manager: ['#/dashboard', '#/students', '#/attendance', '#/courses', '#/payments', '#/finance', '#/reports', '#/notifications', '#/staff', '#/traceability'],
+  secretary: ['#/dashboard', '#/students', '#/attendance', '#/courses', '#/payments', '#/reports', '#/notifications', '#/traceability'],
+  teacher: ['#/dashboard', '#/students', '#/attendance', '#/courses', '#/payments', '#/reports', '#/traceability'],
   student: ['#/student', '#/courses'],
 };
 
@@ -265,7 +265,7 @@ const PAGES = {
   '#/staff': { title: 'Staff & accounts', subtitle: 'Every login at the centre: who they are, what they may do, and whether they can still sign in.', render: renderStaff },
   '#/traceability': { title: 'Traceability', subtitle: 'Every requirement, the endpoint behind it, and the screen it appears on.', render: renderTraceability },
   '#/student': { title: 'My dashboard', subtitle: 'Your courses, your absences, your fees and your next class.', render: renderStudentDashboard },
-  '#/courses': { title: 'Courses', subtitle: 'Every course at the centre. Ask to join the ones you are not in yet.', render: renderStudentCourses },
+  '#/courses': { title: 'Courses', subtitle: 'Every course at the centre, with its teacher, room, fee and seats.', render: renderCourses },
 };
 
 async function renderRoute() {
@@ -2414,6 +2414,128 @@ function showSecret(title, email, password) {
       <p class="muted small">The person signs in with the role that matches this account, then can ask the desk for a new password at any time.</p>`,
     onSubmit: async () => {},
   });
+}
+
+// ---------------------------------------------------------------------------
+// Courses for the staff
+// The manager creates and edits courses, sets the fee and the capacity, assigns
+// the teacher and can switch a course off; the desk and the teacher see the
+// list. A course with students or sessions is switched off rather than deleted,
+// so the records behind it stay readable.
+// ---------------------------------------------------------------------------
+async function renderStaffCourses() {
+  const [{ courses }, { users }] = await Promise.all([
+    api('/api/courses'),
+    state.user.role === 'manager' ? api('/api/users?role=teacher') : Promise.resolve({ users: [] }),
+  ]);
+  const teachers = users;
+  const isManager = state.user.role === 'manager';
+
+  const openCourse = (course) => {
+    openModal({
+      title: course ? `Edit ${course.name}` : 'New course',
+      subtitle: 'The fee, the capacity and the teacher are the manager\'s decision.',
+      submitLabel: course ? 'Save course' : 'Create course',
+      body: `
+        <div class="form-grid">
+          <div class="field full"><label>Name</label><input class="input" name="name" value="${course ? esc(course.name) : ''}" required></div>
+          <div class="field"><label>Subject</label><input class="input" name="subject" value="${course ? esc(course.subject) : ''}" required></div>
+          <div class="field"><label>Level</label><input class="input" name="level" value="${course ? esc(course.level) : ''}" placeholder="Grade 12" required></div>
+          <div class="field"><label>Teacher</label>
+            <select class="input" name="teacherId">
+              ${teachers.map((t) => `<option value="${t.id}" ${course && course.teacherId === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field"><label>Room</label><input class="input" name="room" value="${course ? esc(course.room) : ''}" required></div>
+          <div class="field"><label>Weekly slot</label><input class="input" name="schedule" value="${course ? esc(course.schedule) : ''}" placeholder="Sat &amp; Tue, 10:00"></div>
+          <div class="field"><label>Monthly fee (EGP)</label><input class="input" name="feeEGP" type="number" min="1" value="${course ? course.feeEGP : 600}" required></div>
+          <div class="field"><label>Seats</label><input class="input" name="capacity" type="number" min="1" value="${course ? course.capacity : 20}"></div>
+          <div class="field"><label>Centre share (%)</label><input class="input" name="centerSharePercent" type="number" min="0" max="100" value="${course ? course.centerSharePercent : 30}"></div>
+        </div>`,
+      onSubmit: async (form) => {
+        const data = Object.fromEntries(form.entries());
+        const body = {
+          name: data.name,
+          subject: data.subject,
+          level: data.level,
+          teacherId: data.teacherId,
+          room: data.room,
+          schedule: data.schedule,
+          feeEGP: Number(data.feeEGP),
+          capacity: Number(data.capacity),
+          centerSharePercent: Number(data.centerSharePercent),
+        };
+        if (course) await api(`/api/courses/${course.id}`, { method: 'PUT', body });
+        else await api('/api/courses', { method: 'POST', body });
+        toast(course ? 'Course saved.' : 'Course created.', 'success');
+        await renderStaffCourses();
+      },
+    });
+  };
+
+  $('#view').innerHTML = `
+    <div class="toolbar">
+      <span class="badge grey">${courses.length} courses</span>
+      <div class="spacer"></div>
+      ${isManager ? '<button class="btn" id="new-course">+ New course</button>' : ''}
+    </div>
+    <div class="card">
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Course</th><th>Teacher</th><th>Room</th><th>Weekly slot</th><th>Fee</th><th>Seats</th>${isManager ? '<th></th>' : ''}</tr></thead>
+          <tbody>
+            ${courses.length ? courses.map((course) => `
+              <tr>
+                <td><strong>${esc(course.name)}</strong><span class="sub">${esc(course.subject)} &middot; ${esc(course.level)}</span></td>
+                <td>${esc(course.teacherName)}</td>
+                <td>${esc(course.room)}</td>
+                <td>${esc(course.schedule || '—')}</td>
+                <td>${fmtEGP(course.feeEGP)}</td>
+                <td>${course.students} / ${course.capacity}</td>
+                ${isManager ? `<td>
+                  <button class="btn ghost small" data-edit-course="${course.id}">Edit</button>
+                  <button class="btn ghost small" data-toggle-course="${course.id}" data-active="${course.active ? '1' : '0'}">${course.active ? 'Switch off' : 'Switch on'}</button>
+                  <button class="btn danger small" data-delete-course="${course.id}">Delete</button>
+                </td>` : ''}
+              </tr>`).join('') : '<tr><td colspan="7" class="empty">No course yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+  if (!isManager) return;
+  $('#new-course').addEventListener('click', () => openCourse(null));
+  $$('[data-edit-course]').forEach((button) => {
+    button.addEventListener('click', () => openCourse(courses.find((c) => c.id === button.dataset.editCourse)));
+  });
+  $$('[data-toggle-course]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      try {
+        await api(`/api/courses/${button.dataset.toggleCourse}`, { method: 'PUT', body: { active: button.dataset.active !== '1' } });
+        toast('Course updated.');
+        await renderStaffCourses();
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    });
+  });
+  $$('[data-delete-course]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      if (!confirm('Delete this course? A course with students or sessions cannot be deleted.')) return;
+      try {
+        await api(`/api/courses/${button.dataset.deleteCourse}`, { method: 'DELETE' });
+        toast('Course deleted.');
+        await renderStaffCourses();
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    });
+  });
+}
+
+async function renderCourses() {
+  if (state.user.role === 'student') return renderStudentCourses();
+  return renderStaffCourses();
 }
 
 // ---------------------------------------------------------------------------
