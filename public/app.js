@@ -292,7 +292,10 @@ async function renderDashboard() {
   const data = await api('/api/dashboard');
   const cards = data.cards;
   const maxTrend = Math.max(1, ...data.trend.map((d) => d.present));
-  const paid = cards.students - cards.unpaidStudents;
+  // The students' debt and the approvals waiting at the desk are not a
+  // teacher's business: their dashboard is their classes and their own account.
+  const isTeacher = state.user.role === 'teacher';
+  const paid = isTeacher ? 0 : cards.students - cards.unpaidStudents;
 
   const view = $('#view');
   view.innerHTML = `
@@ -315,12 +318,19 @@ async function renderDashboard() {
         <div class="value">${Number(cards.collectedEGP).toLocaleString('en-US')}<small>EGP</small></div>
         <div class="foot">Approved payments only${state.user.role === 'teacher' ? ' on my courses' : ''} &middot; the centre keeps ${money(cards.centerShareEGP)} EGP of it</div>
       </div>
+      ${isTeacher ? `
+      <div class="stat amber">
+        <div class="accent"></div>
+        <div class="label">My share</div>
+        <div class="value">${Number(cards.teacherShareEGP).toLocaleString('en-US')}<small>EGP</small></div>
+        <div class="foot">${fmtEGP(cards.teacherPaidEGP)} of it handed to the centre this month</div>
+      </div>` : `
       <div class="stat red">
         <div class="accent"></div>
         <div class="label">Outstanding</div>
         <div class="value">${Number(cards.outstandingEGP).toLocaleString('en-US')}<small>EGP</small></div>
         <div class="foot">${cards.unpaidStudents} student${cards.unpaidStudents === 1 ? '' : 's'} still owe money</div>
-      </div>
+      </div>`}
     </div>
 
     <div class="card" style="margin-top:16px">
@@ -365,11 +375,12 @@ async function renderDashboard() {
       <div class="card">
         <div class="card-head">
           <div>
-            <h2>Fee position, ${esc(data.month)}</h2>
-            <p>Course fee against approved payments.</p>
+            <h2>${isTeacher ? 'My courses' : `Fee position, ${esc(data.month)}`}</h2>
+            <p>${isTeacher ? 'The classes I teach, the room, and the seats taken.' : 'Course fee against approved payments.'}</p>
           </div>
         </div>
         <div class="card-body">
+          ${isTeacher ? '' : `
           <div class="split-bar">
             <div class="seg green" style="width:${(paid / Math.max(1, cards.students)) * 100}%"></div>
             <div class="seg red" style="width:${(cards.unpaidStudents / Math.max(1, cards.students)) * 100}%"></div>
@@ -377,15 +388,15 @@ async function renderDashboard() {
           <div class="legend">
             <span class="item"><span class="swatch green"></span>${paid} paid in full</span>
             <span class="item"><span class="swatch red"></span>${cards.unpaidStudents} partial or unpaid</span>
-          </div>
-          <table style="margin-top:18px">
-            <thead><tr><th>Course</th><th>Students</th><th>Monthly fee</th></tr></thead>
+          </div>`}
+          <table style="margin-top:${isTeacher ? 0 : 18}px">
+            <thead><tr><th>Course</th><th>Students</th><th>${isTeacher ? 'Seats' : 'Monthly fee'}</th></tr></thead>
             <tbody>
               ${data.byCourse.map((course) => `
                 <tr>
-                  <td><strong>${esc(course.name)}</strong></td>
+                  <td><strong>${esc(course.name)}</strong>${isTeacher ? `<span class="sub">${esc(course.room)}</span>` : ''}</td>
                   <td>${course.students}</td>
-                  <td>${fmtEGP(course.feeEGP)}</td>
+                  <td>${isTeacher ? `${course.students} / ${course.capacity}` : fmtEGP(course.feeEGP)}</td>
                 </tr>`).join('')}
             </tbody>
           </table>
@@ -425,6 +436,15 @@ async function renderStudents() {
   const [{ students }, { courses }] = await Promise.all([api('/api/students'), api('/api/courses')]);
   state.courses = courses;
   const canEdit = state.user.role !== 'teacher';
+  // A teacher's list is the class list: names, courses and phone numbers of the
+  // students they teach. The fees and the parents' numbers stay with the desk.
+  const isTeacher = state.user.role === 'teacher';
+  const subtitle = $('#page-subtitle');
+  if (subtitle) {
+    subtitle.textContent = isTeacher
+      ? 'The students in my classes, with the phone number I can reach them on.'
+      : 'Everyone registered, with their parent contacts and fee position.';
+  }
 
   const view = $('#view');
   view.innerHTML = `
@@ -434,6 +454,7 @@ async function renderStudents() {
         <input class="input" id="student-search" placeholder="Search by name, code or phone">
       </div>
       <span class="badge grey" id="student-count">${students.length} students</span>
+      ${isTeacher ? '<span class="badge indigo">My classes only</span>' : ''}
       <div class="spacer"></div>
       ${canEdit ? '<button class="btn" id="add-student">+ Add student</button>' : ''}
     </div>
@@ -444,11 +465,11 @@ async function renderStudents() {
           <thead>
             <tr>
               <th>Student</th><th>Course</th><th>Grade</th><th>Phone</th>
-              <th>Parent</th><th>This month</th><th></th>
+              ${isTeacher ? '' : '<th>Parent</th><th>This month</th>'}${canEdit ? '<th></th>' : ''}
             </tr>
           </thead>
           <tbody id="students-body">
-            ${students.map((student) => studentRow(student, canEdit)).join('')}
+            ${students.map((student) => studentRow(student, canEdit, isTeacher)).join('')}
           </tbody>
         </table>
       </div>
@@ -460,8 +481,8 @@ async function renderStudents() {
     const filtered = students.filter((s) =>
       `${s.name} ${s.code} ${s.phone} ${s.parentPhone}`.toLowerCase().includes(term));
     $('#students-body').innerHTML = filtered.length
-      ? filtered.map((student) => studentRow(student, canEdit)).join('')
-      : '<tr><td colspan="7" class="empty">No student matches that search.</td></tr>';
+      ? filtered.map((student) => studentRow(student, canEdit, isTeacher)).join('')
+      : `<tr><td colspan="${isTeacher ? 5 : 7}" class="empty">No student matches that search.</td></tr>`;
     $('#student-count').textContent = `${filtered.length} of ${students.length} students`;
     bindStudentActions();
   });
@@ -515,7 +536,7 @@ async function renderStudents() {
   }
 }
 
-function studentRow(student, canEdit) {
+function studentRow(student, canEdit, isTeacher = false) {
   return `
     <tr>
       <td>
@@ -526,18 +547,18 @@ function studentRow(student, canEdit) {
         ? `<span class="sub">asked for ${student.requestedCourses.map((course) => esc(course.name)).join(', ')}</span>` : ''}</td>
       <td>${esc(student.grade)}</td>
       <td>${esc(student.phone)}</td>
-      <td>
+      ${isTeacher ? '' : `<td>
         ${esc(student.parentName)}
         <span class="sub">${esc(student.parentPhone)}</span>
       </td>
       <td>
         ${feeBadge(student.status)}
         ${student.outstandingEGP > 0 ? `<span class="sub">${fmtEGP(student.outstandingEGP)} due</span>` : `<span class="sub">${fmtEGP(student.paidEGP)} paid</span>`}
-      </td>
-      <td>
-        ${canEdit && state.user.role === 'manager'
+      </td>`}
+      ${canEdit ? `<td>
+        ${state.user.role === 'manager'
           ? `<button class="btn danger small" data-remove-student="${student.id}">Remove</button>` : ''}
-      </td>
+      </td>` : ''}
     </tr>`;
 }
 
@@ -770,7 +791,7 @@ async function renderPayments() {
   const subtitles = {
     manager: 'What the centre collected, what the teachers pay the centre, and the approvals.',
     secretary: 'The lesson money, the centre\'s share, and who still has to pay.',
-    teacher: 'The fees of my own lessons, my share, and what I owe the centre.',
+    teacher: 'My share of my lessons, and what I still owe the centre.',
   };
   const subtitle = $('#page-subtitle');
   if (subtitle) subtitle.textContent = subtitles[state.user.role] || '';
@@ -858,31 +879,35 @@ function centrePaymentsTable(rows, showTeacher) {
     </table>`;
 }
 
-function courseRequestsCard(enrollments, { canRecord, canReject }) {
+function courseRequestsCard(enrollments, { canRecord, canReject, canAccept }) {
   return `
     <div class="card" style="margin-top:16px">
       <div class="card-head">
         <div>
           <h2>Course requests</h2>
-          <p>A student asked for a course. Record the fee; the manager's approval activates the course.</p>
+          <p>A student asked for a course. The secretary checks the seats in the room and accepts or refuses; the manager does not decide this.</p>
         </div>
         <span class="badge indigo">${enrollments.length} waiting</span>
       </div>
       <div class="card-body tight">
         <table>
-          <thead><tr><th>Student</th><th>Course</th><th>Fee</th><th>Asked</th><th></th></tr></thead>
+          <thead><tr><th>Student</th><th>Course</th><th>Seats</th><th>Fee</th><th>Asked</th><th></th></tr></thead>
           <tbody>
             ${enrollments.length ? enrollments.map((row) => `
               <tr>
                 <td><strong>${esc(row.studentName)}</strong><span class="sub">${esc(row.studentCode)}</span></td>
-                <td>${esc(row.courseName)}</td>
-                <td>${fmtEGP(row.feeEGP)}</td>
+                <td>${esc(row.courseName)}<span class="sub">${esc(row.room || '')}</span></td>
+                <td>${row.capacity
+                  ? `${row.enrolled} / ${row.capacity}${row.full ? ' <span class="badge amber">full</span>' : ''}`
+                  : '&mdash;'}</td>
+                <td>${fmtEGP(row.feeEGP)}<span class="sub">${row.feeRecorded ? `fee ${esc(row.feeRecorded)}` : 'fee not taken yet'}</span></td>
                 <td class="muted">${fmtDateTime(row.requestedAt)}</td>
                 <td>
-                  ${canRecord ? `<button class="btn small" data-request-pay="${row.id}" data-student="${row.studentId}" data-course="${row.courseId}" data-amount="${row.feeEGP}" data-label="${esc(`${row.studentName} — ${row.courseName}`)}">Record payment</button>` : ''}
+                  ${canAccept ? `<button class="btn small" data-accept-request="${row.id}" data-name="${esc(row.studentName)}" data-course="${esc(row.courseName)}" data-full="${row.full ? '1' : ''}">Accept</button>` : ''}
+                  ${canRecord ? `<button class="btn ghost small" data-request-pay="${row.id}" data-student="${row.studentId}" data-course="${row.courseId}" data-amount="${row.feeEGP}" data-label="${esc(`${row.studentName} — ${row.courseName}`)}">Record fee</button>` : ''}
                   ${canReject ? `<button class="btn danger small" data-reject-request="${row.id}">Refuse</button>` : ''}
                 </td>
-              </tr>`).join('') : '<tr><td colspan="5" class="empty">No course request is waiting.</td></tr>'}
+              </tr>`).join('') : '<tr><td colspan="6" class="empty">No course request is waiting.</td></tr>'}
           </tbody>
         </table>
       </div>
@@ -1017,7 +1042,7 @@ function openCentrePaymentModal(courses) {
   }
 }
 
-function bindPaymentButtons(students, { canApprove, canReject }) {
+function bindPaymentButtons(students, { canApprove, canReject, canAccept }) {
   $$('[data-approve]').forEach((button) => {
     button.addEventListener('click', async () => {
       button.disabled = true;
@@ -1051,6 +1076,38 @@ function bindPaymentButtons(students, { canApprove, canReject }) {
     }));
   });
 
+  if (canAccept) {
+    $$('[data-accept-request]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const id = button.dataset.acceptRequest;
+        const name = button.dataset.name;
+        const course = button.dataset.course;
+        const full = button.dataset.full === '1';
+        if (full && !confirm(`${course} is full. Accept ${name} anyway, if the room can take one more?`)) return;
+        try {
+          await api(`/api/enrollments/${id}/approve`, { method: 'POST', body: full ? { force: true } : {} });
+          toast(`${name} is in ${course}.`, 'success');
+          await renderPayments();
+        } catch (error) {
+          // The server says the room is full: she is the one who knows, so offer
+          // to accept anyway instead of dead-ending her.
+          if (/full/i.test(error.message)) {
+            if (!confirm(`${error.message}\n\nAccept anyway?`)) return;
+            try {
+              await api(`/api/enrollments/${id}/approve`, { method: 'POST', body: { force: true } });
+              toast(`${name} accepted over the seat count.`, 'success');
+              await renderPayments();
+            } catch (again) {
+              toast(again.message, 'error');
+            }
+          } else {
+            toast(error.message, 'error');
+          }
+        }
+      });
+    });
+  }
+
   if (canReject) {
     $$('[data-reject-request]').forEach((button) => {
       button.addEventListener('click', async () => {
@@ -1068,9 +1125,11 @@ function bindPaymentButtons(students, { canApprove, canReject }) {
 }
 
 async function renderTeacherPayments() {
-  const [summary, { payments }, centre] = await Promise.all([
+  // A teacher's money is their own account with the centre: what their lessons
+  // brought in, their share, and what they owe. The students' payments one by
+  // one are not on this screen.
+  const [summary, centre] = await Promise.all([
     api('/api/payments/summary'),
-    api('/api/payments'),
     api('/api/center-payments').catch(() => ({ payments: [] })),
   ]);
 
@@ -1132,26 +1191,24 @@ async function renderTeacherPayments() {
     <div class="card" style="margin-top:16px">
       <div class="card-head">
         <div>
-          <h2>Fees recorded on my courses</h2>
-          <p>Read only: the secretary takes the money, the manager approves it.</p>
-        </div>
-        <span class="badge grey">${payments.length} records</span>
-      </div>
-      <div class="card-body tight">${paymentsRecordsTable(payments, false)}</div>
-    </div>
-
-    <div class="card" style="margin-top:16px">
-      <div class="card-head">
-        <div>
           <h2>Paid to the centre</h2>
           <p>My share of the lessons, handed to the centre.</p>
         </div>
         <span class="badge indigo">${fmtEGP(summary.paidToCenterEGP)}</span>
       </div>
       <div class="card-body tight">${centrePaymentsTable(centre.payments, false)}</div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-body">
+        <strong>Your account, not the students'.</strong>
+        The fees are taken at the front desk and approved by the manager, so the student payments are not
+        on this screen. What you see here is your own money: what your lessons collected, your share of
+        them, and what you still owe the centre.
+      </div>
     </div>`;
 
-  bindPaymentButtons([], { canApprove: false, canReject: false });
+  bindPaymentButtons([], { canApprove: false, canReject: false, canAccept: false });
 }
 
 async function renderSecretaryPayments() {
@@ -1193,7 +1250,7 @@ async function renderSecretaryPayments() {
       })}
     </div>
 
-    ${courseRequestsCard(requests.enrollments, { canRecord: true, canReject: false })}
+    ${courseRequestsCard(requests.enrollments, { canRecord: true, canReject: true, canAccept: true })}
 
     <div class="card" style="margin-top:16px">
       <div class="card-head">
@@ -1217,16 +1274,17 @@ async function renderSecretaryPayments() {
       <div class="card-body tight">${paymentsRecordsTable(payments, false)}</div>
     </div>`;
 
-  bindPaymentButtons(status.students, { canApprove: false, canReject: false });
+  bindPaymentButtons(status.students, { canApprove: false, canReject: false, canAccept: true });
 }
 
 async function renderManagerPayments() {
-  const [summary, status, { payments }, centre, requests, { courses }] = await Promise.all([
+  // The manager approves the money. A course request is the secretary's call,
+  // so it is not on this screen.
+  const [summary, status, { payments }, centre, { courses }] = await Promise.all([
     api('/api/payments/summary'),
     api('/api/payments/status'),
     api('/api/payments'),
     api('/api/center-payments'),
-    api('/api/enrollments').catch(() => ({ enrollments: [] })),
     api('/api/courses'),
   ]);
   const pending = payments.filter((p) => p.status === 'pending');
@@ -1262,8 +1320,6 @@ async function renderManagerPayments() {
       })}
     </div>
 
-    ${courseRequestsCard(requests.enrollments, { canRecord: true, canReject: true })}
-
     <div class="card" style="margin-top:16px">
       <div class="card-head">
         <div>
@@ -1279,7 +1335,7 @@ async function renderManagerPayments() {
       <div class="card-head">
         <div>
           <h2>Approve the payments students made</h2>
-          <p>${pending.length} waiting. Approving a course request's fee also activates that course.</p>
+          <p>${pending.length} waiting. Approving marks the money as approved; the seat in the course is the secretary's decision.</p>
         </div>
         <span class="badge amber">${pending.length} pending</span>
       </div>
@@ -1297,7 +1353,7 @@ async function renderManagerPayments() {
       <div class="card-body tight">${unpaidStudentsTable(status.students, true)}</div>
     </div>`;
 
-  bindPaymentButtons(status.students, { canApprove: true, canReject: true });
+  bindPaymentButtons(status.students, { canApprove: true, canReject: false, canAccept: false });
   const centreButton = $('#record-centre-payment');
   if (centreButton) centreButton.addEventListener('click', () => openCentrePaymentModal(courses));
 }
@@ -1349,9 +1405,9 @@ async function renderStudentDashboard() {
     ${data.requested.length ? `
       <div class="card" style="margin-top:16px">
         <div class="card-body">
-          <strong>Waiting for the manager:</strong>
+          <strong>Waiting for the secretary:</strong>
           ${data.requested.map((course) => `${esc(course.name)} (${fmtEGP(course.feeEGP)} a month)`).join(', ')}.
-          Pay the fee at the desk and the course appears here once the manager approves it.
+          She checks the seats in the room and accepts you; pay the fee at the desk and the course appears here.
         </div>
       </div>` : ''}
 
@@ -1518,13 +1574,13 @@ async function renderStudentCourses() {
               <div><div class="k">Room</div><div class="v">${esc(course.room)}</div></div>
               <div><div class="k">Weekly slot</div><div class="v">${esc(course.schedule)}</div></div>
               <div><div class="k">Monthly fee</div><div class="v">${fmtEGP(course.feeEGP)}</div></div>
-              <div><div class="k">Students</div><div class="v">${course.students}</div></div>
+              <div><div class="k">Seats</div><div class="v">${course.students} / ${course.capacity || '—'}</div></div>
             </div>
             <div class="qr-actions" style="margin-top:16px">
               ${course.enrolled
                 ? '<span class="muted small">Already on your dashboard.</span>'
                 : course.requested
-                  ? '<span class="muted small">Asked. It appears on your dashboard once the manager approves the fee.</span>'
+                  ? '<span class="muted small">Asked. The secretary checks the seats; it appears on your dashboard once she accepts.</span>'
                   : `<button class="btn" data-ask="${course.id}" data-name="${esc(course.name)}" data-fee="${course.feeEGP}">Ask to join</button>`}
             </div>
           </div>
@@ -1543,8 +1599,9 @@ async function renderStudentCourses() {
         subtitle: `${name} costs ${fmtEGP(fee)} a month.`,
         submitLabel: 'Send the request',
         body: `
-          <p>The request goes to the front desk. Pay the fee there and the manager's approval adds
-          the course to your dashboard, with its sessions and attendance.</p>`,
+          <p>The request goes to the front desk. The secretary checks whether the room has a seat
+          left, accepts you, and takes the fee. The course then appears on your dashboard with its
+          sessions and attendance.</p>`,
         onSubmit: async () => {
           await api('/api/student/enrollments', { method: 'POST', body: { courseId: button.dataset.ask } });
           toast('Request sent. Pay the fee at the desk.', 'success');
@@ -1716,4 +1773,5 @@ $('#today-label').textContent = new Date().toLocaleDateString('en-GB', { weekday
   const restored = await restoreSession();
   if (restored) await renderRoute();
 })();
+
 
