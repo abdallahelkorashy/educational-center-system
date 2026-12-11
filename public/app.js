@@ -23,7 +23,7 @@ const DEMO = {
 };
 
 const NAV_BY_ROLE = {
-  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
+  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/staff', '#/traceability'],
   secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
   teacher: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
   student: ['#/student', '#/courses'],
@@ -259,6 +259,7 @@ const PAGES = {
   '#/students': { title: 'Students', subtitle: 'Everyone registered, with their parent contacts and fee position.', render: renderStudents },
   '#/attendance': { title: 'Attendance & QR', subtitle: 'Open a session, show its QR code, watch the class check in.', render: renderAttendance },
   '#/payments': { title: 'Payments', subtitle: 'Who paid, who did not, and the manager\'s approval.', render: renderPayments },
+  '#/staff': { title: 'Staff & accounts', subtitle: 'Every login at the centre: who they are, what they may do, and whether they can still sign in.', render: renderStaff },
   '#/traceability': { title: 'Traceability', subtitle: 'Every requirement, the endpoint behind it, and the screen it appears on.', render: renderTraceability },
   '#/student': { title: 'My dashboard', subtitle: 'Your courses, your absences, your fees and your next class.', render: renderStudentDashboard },
   '#/courses': { title: 'Courses', subtitle: 'Every course at the centre. Ask to join the ones you are not in yet.', render: renderStudentCourses },
@@ -1612,6 +1613,204 @@ async function renderStudentCourses() {
         },
       });
     });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Staff and accounts (manager only)
+// Every role signs in with an account row, so hiring a secretary, changing a
+// role, switching an account off or resetting a password all happen here.
+// ---------------------------------------------------------------------------
+async function renderStaff() {
+  const [{ users, counts, roles }, { students }] = await Promise.all([api('/api/users'), api('/api/students')]);
+  const roleTone = { manager: 'indigo', secretary: 'green', teacher: 'amber', student: 'grey' };
+
+  $('#view').innerHTML = `
+    <div class="grid cols-4">
+      ${roles.map((role) => `
+        <div class="stat">
+          <div class="accent"></div>
+          <div class="label">${esc(role[0].toUpperCase() + role.slice(1))}s</div>
+          <div class="value">${counts[role] || 0}</div>
+          <div class="foot">${role === 'student' ? 'One login per student' : role === 'manager' ? 'Approves the money' : role === 'secretary' ? 'Front desk' : 'Teaching accounts'}</div>
+        </div>`).join('')}
+    </div>
+
+    <div class="toolbar" style="margin-top:16px">
+      <div class="search">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input class="input" id="user-search" placeholder="Search by name or email">
+      </div>
+      <span class="badge grey" id="user-count">${users.length} accounts</span>
+      <div class="spacer"></div>
+      <button class="btn" id="add-user">+ New account</button>
+    </div>
+
+    <div class="card">
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Account</th><th>Role</th><th>State</th><th>Since</th><th></th></tr></thead>
+          <tbody id="users-body">${users.map((user) => userRow(user, roleTone)).join('')}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-body">
+        <strong>Why the roles matter.</strong> Only a manager approves a payment and manages accounts; only the
+        secretary issues a QR code and decides a course request; a teacher sees their own classes and their own
+        money; a student sees only their own record. Every check is on the server, so hiding a button is not the
+        control.
+      </div>
+    </div>`;
+
+  const bind = () => {
+    $$('[data-edit-user]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const user = users.find((u) => u.id === button.dataset.editUser);
+        openModal({
+          title: `Edit ${user.name}`,
+          subtitle: 'Changing the role changes which screens open for this account.',
+          submitLabel: 'Save account',
+          body: `
+            <div class="form-grid">
+              <div class="field"><label>Name</label><input class="input" name="name" value="${esc(user.name)}" required></div>
+              <div class="field"><label>Email</label><input class="input" name="email" type="email" value="${esc(user.email)}" required></div>
+              <div class="field"><label>Role</label>
+                <select class="input" name="role">
+                  ${roles.map((role) => `<option value="${role}" ${role === user.role ? 'selected' : ''}>${esc(role)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="field"><label>State</label>
+                <select class="input" name="active">
+                  <option value="true" ${user.active ? 'selected' : ''}>Active</option>
+                  <option value="false" ${!user.active ? 'selected' : ''}>Switched off</option>
+                </select>
+              </div>
+            </div>`,
+          onSubmit: async (form) => {
+            const data = Object.fromEntries(form.entries());
+            await api(`/api/users/${user.id}`, {
+              method: 'PUT',
+              body: { name: data.name, email: data.email, role: data.role, active: data.active === 'true' },
+            });
+            toast('Account updated.', 'success');
+            await renderStaff();
+          },
+        });
+      });
+    });
+
+    $$('[data-reset-user]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const user = users.find((u) => u.id === button.dataset.resetUser);
+        if (!confirm(`Set a new password for ${user.name}? Their open sessions end.`)) return;
+        try {
+          const result = await api(`/api/users/${user.id}/password`, { method: 'POST', body: {} });
+          showSecret(`New password for ${user.name}`, result.user.email, result.password);
+          await renderStaff();
+        } catch (error) {
+          toast(error.message, 'error');
+        }
+      });
+    });
+
+    $$('[data-delete-user]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const user = users.find((u) => u.id === button.dataset.deleteUser);
+        if (!confirm(`Delete the account of ${user.name}? The record behind it stays.`)) return;
+        try {
+          await api(`/api/users/${user.id}`, { method: 'DELETE' });
+          toast('Account deleted.');
+          await renderStaff();
+        } catch (error) {
+          toast(error.message, 'error');
+        }
+      });
+    });
+  };
+  bind();
+
+  const search = $('#user-search');
+  search.addEventListener('input', () => {
+    const term = search.value.trim().toLowerCase();
+    const filtered = users.filter((u) => `${u.name} ${u.email} ${u.role} ${u.studentCode || ''}`.toLowerCase().includes(term));
+    $('#users-body').innerHTML = filtered.length
+      ? filtered.map((user) => userRow(user, roleTone)).join('')
+      : '<tr><td colspan="5" class="empty">No account matches that search.</td></tr>';
+    $('#user-count').textContent = `${filtered.length} of ${users.length} accounts`;
+    bind();
+  });
+
+  $('#add-user').addEventListener('click', () => {
+    openModal({
+      title: 'New account',
+      subtitle: 'Leave the password empty and the system makes one you can hand over.',
+      submitLabel: 'Create account',
+      body: `
+        <div class="form-grid">
+          <div class="field full"><label>Full name</label><input class="input" name="name" required></div>
+          <div class="field"><label>Email</label><input class="input" name="email" type="email" required></div>
+          <div class="field"><label>Role</label>
+            <select class="input" name="role" id="new-role">
+              ${roles.map((role) => `<option value="${role}">${esc(role)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field full" id="student-pick" style="display:none">
+            <label>Student record (for a student account)</label>
+            <select class="input" name="studentId">
+              ${students.map((s) => `<option value="${s.id}">${esc(s.name)} — ${esc(s.code)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field full"><label>Password (optional)</label><input class="input" name="password" placeholder="Leave empty to generate one"></div>
+        </div>`,
+      onSubmit: async (form) => {
+        const data = Object.fromEntries(form.entries());
+        const result = await api('/api/users', {
+          method: 'POST',
+          body: { name: data.name, email: data.email, role: data.role, studentId: data.studentId, password: data.password },
+        });
+        showSecret('Account created', result.user.email, result.password);
+        await renderStaff();
+      },
+    });
+    const role = $('#new-role');
+    role.addEventListener('change', () => {
+      $('#student-pick').style.display = role.value === 'student' ? '' : 'none';
+    });
+  });
+}
+
+function userRow(user, roleTone) {
+  return `
+    <tr>
+      <td>
+        <strong>${esc(user.name)}</strong>
+        <span class="sub">${esc(user.email)}${user.studentCode ? ` &middot; ${esc(user.studentCode)}` : ''}</span>
+      </td>
+      <td><span class="badge ${roleTone[user.role] || 'grey'}">${esc(user.role)}</span></td>
+      <td>${user.active ? '<span class="badge green">Active</span>' : '<span class="badge red">Switched off</span>'}</td>
+      <td class="muted small">${user.createdAt ? fmtDateTime(user.createdAt) : '—'}</td>
+      <td>
+        <button class="btn ghost small" data-edit-user="${user.id}">Edit</button>
+        <button class="btn ghost small" data-reset-user="${user.id}">Reset password</button>
+        <button class="btn danger small" data-delete-user="${user.id}">Delete</button>
+      </td>
+    </tr>`;
+}
+
+// A password shown once, for the manager to hand to the person. It is never
+// readable again: only its hash is stored.
+function showSecret(title, email, password) {
+  openModal({
+    title,
+    subtitle: 'Write this down now: the system stores only a hash, so it cannot show it again.',
+    submitLabel: 'Done',
+    body: `
+      <div class="field"><label>Email</label><input class="input" value="${esc(email)}" readonly></div>
+      <div class="field"><label>Password</label><input class="input" value="${esc(password || '(unchanged)')}" readonly></div>
+      <p class="muted small">The person signs in with the role that matches this account, then can ask the desk for a new password at any time.</p>`,
+    onSubmit: async () => {},
   });
 }
 
