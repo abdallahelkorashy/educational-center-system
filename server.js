@@ -2377,6 +2377,59 @@ route('GET', '/api/student/dashboard', {
 
 // Every course at the centre, marked with the ones this student is in or asked
 // for: the Courses tab.
+// The student side of "Pay Fees": the student chooses a method and confirms, and
+// the request lands at the desk. The money is still taken and approved there,
+// because the demo has no card gateway; what changes is that the student starts
+// it and the desk sees exactly what was asked for.
+route('POST', '/api/student/payments', {
+  roles: ['student'],
+  summary: 'Ask to pay a course fee, choosing the method',
+  screen: 'Student dashboard',
+  requirements: ['R46'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden, 409 Conflict',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const { courseId, amountEGP, method, note } = ctx.body || {};
+  const courses = activeCourseIds(student);
+  const targetCourseId = String(courseId || courses[0] || student.courseId || '');
+  if (!courses.includes(targetCourseId)) fail(400, 'You are not enrolled in that course.', { fields: ['courseId'] });
+  const amount = Number(amountEGP);
+  if (!Number.isFinite(amount) || amount <= 0) fail(400, 'The amount must be a number greater than zero.', { fields: ['amountEGP'] });
+  const methods = ['cash', 'card', 'transfer'];
+  if (method && !methods.includes(String(method))) {
+    fail(400, `The method must be one of: ${methods.join(', ')}.`, { fields: ['method'] });
+  }
+  const month = monthStr();
+  const position = feePosition(student, month);
+  if (amount > position.outstandingEGP) {
+    fail(409, `That is more than you owe this month (${position.outstandingEGP} EGP).`, { fields: ['amountEGP'] });
+  }
+  const payment = store.insert('payments', {
+    id: store.nextId('payments', 'PAY'),
+    studentId: student.id,
+    courseId: targetCourseId,
+    amountEGP: amount,
+    purpose: 'subscription',
+    method: method || 'cash',
+    status: 'pending',
+    month,
+    paidAt: nowIso(),
+    recordedBy: ctx.user.id,
+    source: 'student',
+    note: String(note || 'Asked for from the student dashboard'),
+    createdAt: nowIso(),
+  });
+  audit(ctx.user.id, 'payment.requested', 'payments', payment.id,
+    `${student.name} asked to pay ${amount} EGP by ${payment.method}`);
+  return {
+    status: 201,
+    body: {
+      payment: { id: payment.id, status: payment.status, amountEGP: payment.amountEGP, method: payment.method },
+      message: 'Request sent. Take it to the front desk: the secretary records the money and the manager approves it.',
+    },
+  };
+});
+
 route('GET', '/api/student/courses', {
   roles: ['student'],
   summary: 'Every course at the centre, with the ones the student is in',
