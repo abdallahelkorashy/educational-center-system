@@ -21,7 +21,7 @@ connection, no `npm install`.
 | **Dashboard** | Number of students, who is present today, money collected this month against what is still owed, the last seven days of attendance, and the latest recorded actions. |
 | **Students** | Search the list, see each student's parent contacts and fee position, register a new student, remove one. A teacher sees their own class list without the parents' numbers or the fees. |
 | **Attendance & QR** | Open a class session, issue its QR code (the secretary), project it, watch students appear in the list as they check in, close the session. |
-| **Check-in page** | What the QR code opens on a phone: the class list, one tap to check in, confirmation or the reason it was refused. |
+| **Check-in page** | What the QR code opens on a phone: the class it belongs to, the student's own sign-in (remembered after the first time, so the next class is one tap), confirmation or the reason it was refused. |
 | **Payments** | One screen, three money views: the **teacher** sees their own account with the centre (what their lessons collected, their share, what they still owe); the **secretary** sees the lesson money, the centre's share, who still has to pay, and accepts or refuses the students' course requests; the **manager** sees what the teachers pay the centre (the expenses) and approves the payments students made. |
 | **Student dashboard** | The student's own screen: how many courses they are in, their absences and attendance rate, what this month costs and what is still due, their payment history, their attendance session by session, and their next class. |
 | **Courses** | The student's second tab: every course at the centre, with the ones they are in marked, and a button to ask for the rest. |
@@ -39,8 +39,9 @@ Roles are enforced on the server, not by hiding menu items:
   screen: what their lessons collected, their share, what they still owe the centre. Not the
   students' payments one by one, and no parent numbers on their class list. No approvals, no deletion
 - **student** — their own dashboard (courses, absences, attendance rate, fees, next class) and the
-  Courses tab where they can ask for a course. No staff screen and no other student's records. The
-  QR code is still how attendance is recorded in class
+  Courses tab where they can ask for a course. No staff screen and no other student's records.
+  Attendance is still one scan of the QR code in class, but the check-in is recorded against the
+  student's own login
 
 ---
 
@@ -107,8 +108,11 @@ student, built from the student code: `S-1001` signs in as `s1001@student.center
    answer `403` if the page tried.
 3. Click **Open check-in page**. That is the page the student's phone gets when it scans the
    code. It opens in a new tab at phone size.
-4. Pick a name and check in. Switch back to the first tab: the student appears in the
-   **Checked in** table within three seconds, because that table polls the API.
+4. On the phone page, sign in as one of the students in that class (for example
+   `s1001@student.center.test` / `student123`) and tap **Check in to this class**. The page
+   records the attendance against that login, not against a name picked from a list. Switch
+   back to the first tab: the student appears in the **Checked in** table within three
+   seconds, because that table polls the API.
 5. Check the same student in again: the page refuses with *already checked in* (409).
 6. Back on the attendance screen, click **Close session**, then try to check in again: the
    QR code is now refused (410 Gone). **Generate new code** gives the session a fresh one.
@@ -163,7 +167,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             108 checks against a running server (see below)
+  smoke.js             128 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -217,7 +221,7 @@ Status codes used: `200`, `201`, `204`, `400`, `401`, `403`, `404`, `405`, `409`
 
 ### The database
 
-One JSON document, `data/db.json`, holding nine tables with the same shape the MySQL
+One JSON document, `data/db.json`, holding ten tables with the same shape the MySQL
 schema would have:
 
 ```
@@ -226,6 +230,9 @@ users          id, name, email, role, passwordHash, active, createdAt,
 courses        id, name, subject, level, feeEGP, teacherId, room, schedule,
                centerSharePercent (the part of every lesson the centre keeps),
                capacity (how many students the room takes)
+userSessions   id, jti, userId, role, createdAt, expiresAt, revokedAt, address
+               (one row per sign-in; logout revokes it, and a token whose row is
+               revoked or expired is refused)
 students       id, code, name, grade, phone, email, parentName, parentPhone,
                parentEmail, courseId, enrolledAt
 enrollments    id, studentId, courseId, status (active | pending | rejected),
@@ -261,6 +268,18 @@ file, not the API.
   immediately when the session is closed (`410 Gone`).
 - One check-in per student per session; a second attempt answers `409`.
 - A student can only check in to a course they are enrolled in (`403`).
+- **A check-in belongs to a student, not to a phone.** `POST /api/attendance/checkin` is
+  student-only: the identity comes from the signed-in student's token, and a request that
+  names a classmate answers `403`. The public QR page no longer carries the class list,
+  because that page is opened by anyone who can see the projected code.
+- **A student code is unique and is never reused.** Codes come from the highest code on file
+  (`S-1015` after `S-1014`), not from the number of students, so removing a student from the
+  middle of the list cannot hand a live code to the next registration. A database that already
+  holds a duplicate is repaired on start: the first holder keeps the code, the later row moves
+  to the next free one.
+- **Logging out ends the session on the server.** Every sign-in opens a row in `userSessions`
+  and the token carries its `jti`; logout marks the row revoked, and the same token answers
+  `401` from then on. The screen asks for confirmation before it signs out.
 - A student asks for a course from the Courses tab; the enrolment stays `pending` until the
   **secretary accepts it**, because she is the one who knows how many students are in the room
   and whether it can take one more. The manager approving the fee is a separate, money-only
@@ -316,8 +335,8 @@ It checks the API end to end: logins and role refusals, the student role and its
 endpoints, student creation and deletion, the QR cycle (manager and teacher refused, secretary
 issues, check in → duplicate → close → refused), payments and approvals, the three money views
 per role, the teacher's refusals, the course request cycle (ask → secretary accepts → enrolled,
-refuse, and the full-room check), the dashboard, and the metadata endpoints. 108 checks, all
-passing.
+refuse, and the full-room check), the check-in identity rules, the student-code rules, the
+dashboard, and the metadata endpoints. 128 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -337,6 +356,30 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round (after the use-case audit)
+
+The audit went through the 26 use cases of the requirements document against the running
+system. This round closes the three defects it found; the missing use cases and the partial
+ones follow in the next two stages.
+
+1. **A student code can no longer be given to two students.** The code was `1001 + the number
+   of students`, so removing a student from the middle of the list made the next registration
+   take a code somebody already held, and check-in took the first match. Codes now come from
+   the highest code on file, are unique, and are never reused; existing codes are untouched,
+   and a database that already holds a duplicate is repaired on start.
+2. **Logout ends the session on the server.** A new `userSessions` table holds one row per
+   sign-in, the token carries that row's `jti`, and logout revokes it: `GET /api/auth/me` with
+   the same token answers `401` afterwards. The screen also asks for confirmation before it
+   signs out, which the document asked for and the demo did not have.
+3. **Check-in asks who the student is.** `POST /api/attendance/checkin` is student-only and
+   takes the identity from the signed-in student's token; a body naming a classmate answers
+   `403`, and the public QR page no longer carries the class list. The phone remembers the
+   sign-in, so from the second class on it is still one tap.
+4. **Traceability**: R37 (the check-in belongs to a student) added; R3, R4 and R9 rewritten for
+   the new behaviour.
+5. **The smoke test grew from 108 to 128 checks**, including the removed-student code case, the
+   token that must stop working after logout, and the four ways a check-in can be refused.
 
 ### 11 December 2026
 
@@ -390,5 +433,6 @@ Asked for after reading the first version:
    single `students.courseId`, a teacher's session list, session detail and close are limited to
    their own courses, the dashboard's pending count is scoped to the teacher's courses, and
    deleting a student takes their enrolment rows with them.
+
 
 
