@@ -171,7 +171,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             258 checks against a running server (see below)
+  smoke.js             275 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -207,6 +207,8 @@ GET    /api/enrollments           course requests with the seats left in each co
 POST   /api/enrollments/:id/approve   accept a course request (secretary only)
 POST   /api/enrollments/:id/reject    refuse a course request (secretary only)
 GET    /api/courses/:id/students        the class list of one course, and who could still be added
+GET    /api/students/:id/performance    one student's attendance per course and month by month
+GET    /api/schedule/weekly             the week as a grid: course slots and sessions, day by day
 POST   /api/courses/:id/students        put a registered student into a course (its teacher, or the secretary)
 DELETE /api/courses/:id/students/:studentId   take a student out of a course (its teacher, or the secretary)
 GET    /api/center-payments       what teachers paid the centre (manager, or own rows)
@@ -359,8 +361,8 @@ dashboard, the account and role rules (create, change a role, reset a password, 
 delete, and the student login created at registration), expenses and the profit line, and the
 metadata endpoints, the reports over a date range, the monthly parent report, and the notification
 preview, send and log, the attendance corrections, the student payment request, and the desk's
-payment edit with the three-step approval, the course editor, and the teacher's class list. 258 checks,
-all passing.
+payment edit with the three-step approval, the course editor, the teacher's class list, the per-student
+performance view and the weekly grid. 275 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -372,7 +374,8 @@ all passing.
   receive. Nothing claims a delivery that did not happen.
 - **Participation and exam marks.** Attendance is the part of the performance score this
   slice has.
-- **Printable per-student reports** and a full timetable view.
+- **Printable per-student reports.** The per-student view is on screen and the reports export to CSV; a
+  printable single-student sheet is not built.
 
 The Traceability page marks each of these as *Partial* or *Out of scope* rather than
 pretending otherwise.
@@ -380,6 +383,32 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 3 (part seven): the week as a grid
+
+The audit's tenth gap: the timetable was a list of sessions, so nobody could see a week at a glance.
+
+1. **`GET /api/schedule/weekly`**: seven days, Saturday first, each day carrying the repeating course
+   slots and the dated sessions on top of them. A session that is not on the repeating pattern still
+   shows, so a one-off class is not invisible.
+2. **A Weekly schedule screen** for the manager, the secretary and the teacher, with the room, the
+   teacher, the seats and, for a session, how many have checked in and whether it is open or closed.
+3. **A teacher sees only their own courses** on the grid, as everywhere else.
+4. **Traceability**: R51. **The smoke test grew from 267 to 275 checks.**
+
+### 11 December 2026, third round, stage 3 (part six): one student's performance
+
+The audit's ninth gap: no per-student view, so a teacher could not answer "how is this one doing".
+
+1. **`GET /api/students/:id/performance`**: attendance per course, month by month over six months,
+   and the recent sessions with attended or missed. A teacher can open it only for a student in one
+   of their own courses (`403` otherwise).
+2. **A Performance button on each student row** opens the view: the overall rate, a row per course,
+   the monthly bars and the last few sessions.
+3. **Attendance only, and the screen says so.** This slice stores a check-in per session and no
+   marks, so the view states plainly that marks and grades are not recorded instead of inventing a
+   score.
+4. **Traceability**: R50. **The smoke test grew from 258 to 267 checks.**
 
 ### 11 December 2026, third round, stage 3 (part five): the teacher's class list
 
