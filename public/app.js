@@ -23,7 +23,7 @@ const DEMO = {
 };
 
 const NAV_BY_ROLE = {
-  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/staff', '#/traceability'],
+  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/finance', '#/staff', '#/traceability'],
   secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
   teacher: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
   student: ['#/student', '#/courses'],
@@ -259,6 +259,7 @@ const PAGES = {
   '#/students': { title: 'Students', subtitle: 'Everyone registered, with their parent contacts and fee position.', render: renderStudents },
   '#/attendance': { title: 'Attendance & QR', subtitle: 'Open a session, show its QR code, watch the class check in.', render: renderAttendance },
   '#/payments': { title: 'Payments', subtitle: 'Who paid, who did not, and the manager\'s approval.', render: renderPayments },
+  '#/finance': { title: 'Expenses & profit', subtitle: 'What the centre earned, what it cost to run, and what is left.', render: renderFinance },
   '#/staff': { title: 'Staff & accounts', subtitle: 'Every login at the centre: who they are, what they may do, and whether they can still sign in.', render: renderStaff },
   '#/traceability': { title: 'Traceability', subtitle: 'Every requirement, the endpoint behind it, and the screen it appears on.', render: renderTraceability },
   '#/student': { title: 'My dashboard', subtitle: 'Your courses, your absences, your fees and your next class.', render: renderStudentDashboard },
@@ -348,7 +349,11 @@ async function renderDashboard() {
           <div class="cell"><div class="k">Teachers' share</div><div class="v">${fmtEGP(cards.teacherShareEGP)}</div></div>
           <div class="cell"><div class="k">Centre share</div><div class="v">${fmtEGP(cards.centerShareEGP)}</div></div>
           <div class="cell"><div class="k">${state.user.role === 'manager' ? 'Received from teachers' : 'Paid to the centre'}</div><div class="v">${fmtEGP(cards.teacherPaidEGP)}</div></div>
+          ${state.user.role === 'manager' ? `
+          <div class="cell"><div class="k">Centre expenses</div><div class="v">${fmtEGP(cards.expensesEGP)}</div></div>
+          <div class="cell"><div class="k">Profit</div><div class="v"><strong>${fmtEGP(cards.profitEGP)}</strong></div></div>` : ''}
         </div>
+        ${state.user.role === 'manager' ? '<div class="note-line">Revenue is what the students paid; the teachers\' payments are income, and the centre\'s own costs (rent, electricity, water, maintenance, salaries) are on the Expenses &amp; profit screen.</div>' : ''}
       </div>
     </div>
 
@@ -1312,7 +1317,7 @@ async function renderManagerPayments() {
         label: 'Received from teachers',
         value: money(summary.paidToCenterEGP),
         unit: 'EGP',
-        foot: 'The expenses section: teachers paying the centre',
+        foot: 'Income, not a cost: teachers handing in their share',
         tone: 'amber',
       })}
       ${statCard({
@@ -1327,8 +1332,9 @@ async function renderManagerPayments() {
     <div class="card" style="margin-top:16px">
       <div class="card-head">
         <div>
-          <h2>Payments from teachers (expenses)</h2>
-          <p>What each teacher paid the centre this month.</p>
+          <h2>Money the teachers paid the centre</h2>
+          <p>Income for the centre, not a cost: this is the teachers' share of their lessons, handed in.
+             The centre's own running costs are on the Expenses &amp; profit screen.</p>
         </div>
         <button class="btn" id="record-centre-payment">+ Record teacher payment</button>
       </div>
@@ -1612,6 +1618,139 @@ async function renderStudentCourses() {
           await renderStudentCourses();
         },
       });
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Expenses and profit (manager only)
+// Requirement 6.5: profit is revenue minus rent, electricity, water,
+// maintenance and salaries. Revenue is the approved payments; the costs are
+// recorded here, by category, and the difference is the profit. The payments
+// the teachers make to the centre are income, not a cost, and are kept apart.
+// ---------------------------------------------------------------------------
+async function renderFinance() {
+  const [summary, expensesData] = await Promise.all([api('/api/finance/summary'), api('/api/expenses')]);
+  const f = summary.finance;
+  const maxCategory = Math.max(1, ...Object.values(f.byCategory));
+
+  $('#view').innerHTML = `
+    <div class="grid cols-4">
+      ${statCard({ label: `Revenue, ${esc(summary.month)}`, value: money(f.revenueEGP), unit: 'EGP', foot: 'Approved student payments', tone: 'green' })}
+      ${statCard({ label: 'Centre expenses', value: money(f.expensesEGP), unit: 'EGP', foot: `${f.entries} recorded cost${f.entries === 1 ? '' : 's'}`, tone: 'amber' })}
+      ${statCard({ label: 'Profit', value: money(f.profitEGP), unit: 'EGP', foot: `${f.marginPercent}% of revenue kept`, tone: f.profitEGP >= 0 ? 'green' : 'red' })}
+      ${statCard({ label: 'Year so far', value: money(summary.year.profitEGP), unit: 'EGP', foot: `${money(summary.year.revenueEGP)} in, ${money(summary.year.expensesEGP)} out` })}
+    </div>
+
+    <div class="grid cols-2" style="margin-top:16px">
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Where the money went</h2><p>This month, by the categories in the requirements document.</p></div>
+          <span class="badge grey">${fmtEGP(f.expensesEGP)}</span>
+        </div>
+        <div class="card-body">
+          <table>
+            <thead><tr><th>Category</th><th>Amount</th><th style="width:45%">Share</th></tr></thead>
+            <tbody>
+              ${Object.entries(f.byCategory).map(([category, amount]) => `
+                <tr>
+                  <td><strong>${esc(category)}</strong></td>
+                  <td>${fmtEGP(amount)}</td>
+                  <td><div class="split-bar" style="height:8px"><div class="seg red" style="width:${Math.round((amount / maxCategory) * 100)}%"></div></div></td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div><h2>Month by month</h2><p>Revenue, expenses and profit for the months on file.</p></div>
+        </div>
+        <div class="card-body">
+          <table>
+            <thead><tr><th>Month</th><th>Revenue</th><th>Expenses</th><th>Profit</th></tr></thead>
+            <tbody>
+              ${summary.series.length ? summary.series.map((row) => `
+                <tr>
+                  <td><strong>${esc(row.month)}</strong></td>
+                  <td>${fmtEGP(row.revenueEGP)}</td>
+                  <td>${fmtEGP(row.expensesEGP)}</td>
+                  <td><strong>${fmtEGP(row.profitEGP)}</strong></td>
+                </tr>`).join('') : '<tr><td colspan="4" class="empty">No month has any money recorded yet.</td></tr>'}
+            </tbody>
+          </table>
+          <div class="note-line">
+            The payments teachers make to the centre are <strong>income</strong> for the centre, not a cost, so they are
+            not in this table: they are on the Payments screen, under "money the teachers paid the centre".
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div><h2>Costs recorded, ${esc(expensesData.month)}</h2><p>Rent, electricity, water, maintenance, salaries: the costs the profit line is calculated from.</p></div>
+        <button class="btn" id="add-expense">+ Record an expense</button>
+      </div>
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Category</th><th>Amount</th><th>Spent</th><th>Note</th><th>Recorded by</th><th></th></tr></thead>
+          <tbody>
+            ${expensesData.expenses.length ? expensesData.expenses.map((row) => `
+              <tr>
+                <td><span class="badge grey">${esc(row.category)}</span></td>
+                <td><strong>${fmtEGP(row.amountEGP)}</strong></td>
+                <td>${fmtDateTime(row.spentAt)}</td>
+                <td class="muted small">${esc(row.note)}</td>
+                <td class="muted small">${esc(row.recordedBy)}</td>
+                <td>
+                  <button class="btn ghost small" data-edit-expense="${row.id}">Edit</button>
+                  <button class="btn danger small" data-delete-expense="${row.id}">Delete</button>
+                </td>
+              </tr>`).join('') : '<tr><td colspan="6" class="empty">No cost recorded for this month.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+
+  const openExpense = (row) => openModal({
+    title: row ? 'Correct an expense' : 'Record an expense',
+    subtitle: 'This is a cost to the centre, not money coming in.',
+    submitLabel: row ? 'Save' : 'Record',
+    body: `
+      <div class="form-grid">
+        <div class="field"><label>Category</label>
+          <select class="input" name="category">
+            ${expensesData.categories.map((category) => `<option value="${category}" ${row && row.category === category ? 'selected' : ''}>${esc(category)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Amount (EGP)</label><input class="input" name="amountEGP" type="number" min="1" value="${row ? row.amountEGP : ''}" required></div>
+        <div class="field full"><label>Note (optional)</label><input class="input" name="note" value="${row ? esc(row.note) : ''}" placeholder="December electricity bill"></div>
+      </div>`,
+    onSubmit: async (form) => {
+      const data = Object.fromEntries(form.entries());
+      if (row) await api(`/api/expenses/${row.id}`, { method: 'PUT', body: { category: data.category, amountEGP: Number(data.amountEGP), note: data.note } });
+      else await api('/api/expenses', { method: 'POST', body: { category: data.category, amountEGP: Number(data.amountEGP), note: data.note } });
+      toast(row ? 'Expense corrected.' : 'Expense recorded.', 'success');
+      await renderFinance();
+    },
+  });
+
+  $('#add-expense').addEventListener('click', () => openExpense(null));
+  $$('[data-edit-expense]').forEach((button) => {
+    button.addEventListener('click', () => openExpense(expensesData.expenses.find((row) => row.id === button.dataset.editExpense)));
+  });
+  $$('[data-delete-expense]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      if (!confirm('Delete this expense?')) return;
+      try {
+        await api(`/api/expenses/${button.dataset.deleteExpense}`, { method: 'DELETE' });
+        toast('Expense deleted.');
+        await renderFinance();
+      } catch (error) {
+        toast(error.message, 'error');
+      }
     });
   });
 }
