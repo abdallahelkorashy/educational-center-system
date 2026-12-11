@@ -25,6 +25,7 @@ connection, no `npm install`.
 | **Payments** | One screen, three money views: the **teacher** sees their own account with the centre (what their lessons collected, their share, what they still owe); the **secretary** sees the lesson money, the centre's share, who still has to pay, and accepts or refuses the students' course requests; the **manager** sees what the teachers pay the centre (the expenses) and approves the payments students made. |
 | **Student dashboard** | The student's own screen: how many courses they are in, their absences and attendance rate, what this month costs and what is still due, their payment history, their attendance session by session, and their next class. |
 | **Courses** | The student's second tab: every course at the centre, with the ones they are in marked, and a button to ask for the rest. |
+| **Reports** | A date range, a course filter, attendance and money per student and per course, **Print** (with a print stylesheet) and **Export CSV**, and the monthly report a parent gets. The manager and the secretary see the whole centre; a teacher sees their own courses. |
 | **Expenses & profit** | The manager's profit screen: revenue from the approved payments, the centre's own costs by category (rent, electricity, water, maintenance, salaries), profit as the difference, the split by category and the months on file. |
 | **Staff & accounts** | The manager's screen for every login at the centre: create an account for any role, change a role, switch one off, reset a password, delete one. The password is shown once when it is made. |
 | **Traceability** | Every requirement from the document mapped to the endpoint and the screen that carry it, the full API list with methods and status codes, and the daily backups on disk. |
@@ -169,7 +170,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             170 checks against a running server (see below)
+  smoke.js             183 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -350,7 +351,8 @@ per role, the teacher's refusals, the course request cycle (ask → secretary ac
 refuse, and the full-room check), the check-in identity rules, the student-code rules, the
 dashboard, the account and role rules (create, change a role, reset a password, switch off,
 delete, and the student login created at registration), expenses and the profit line, and the
-metadata endpoints. 170 checks, all passing.
+metadata endpoints, the reports over a date range and the monthly parent report. 183 checks, all
+passing.
 
 ## 7. What this demo does not cover
 
@@ -370,6 +372,23 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 2 (part three): reports
+
+The audit's fourth gap: the document's "Generate Report" and "View Reports" had no screen and no
+endpoint, and the only summary was the dashboard.
+
+1. **One report endpoint, three audiences.** `GET /api/reports?from=&to=&courseId=` returns
+   attendance and money per student and per course for a date range. The manager and the secretary
+   get the whole centre; a teacher gets their own courses only, which the server enforces.
+2. **A Reports screen** with the range, a course filter, **Print** (a print stylesheet hides the app
+   around the numbers) and **Export CSV** built from the rows on screen.
+3. **The monthly parent report.** `GET /api/reports/parent/:studentId?month=` returns the
+   attendance session by session, the rate, the payments and the fee position, plus a text version
+   ready to read over the phone or send. Manager and secretary only.
+4. **Traceability**: R42 (reports for the three staff roles) and R43 (the parent report).
+5. **The smoke test grew from 170 to 183 checks**, including the teacher's scope, a backwards date
+   range, and the parent report refusing a teacher.
 
 ### 11 December 2026, third round, stage 2 (part two): expenses and profit
 
