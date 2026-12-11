@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 48 requirements and a route table', meta.requirements.length === 48 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 51 requirements and a route table', meta.requirements.length === 51 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -685,6 +685,52 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const allStudents = (await call('/api/students', { token: sec.token })).json.students;
   const row9 = allStudents.find((s) => s.id === 'STU-0009');
   check('a student taken out of a course is no longer in it', row9 && !(row9.courses || []).some((c) => c.id === 'CRS-0002'), JSON.stringify(row9 && row9.courses));
+
+  console.log("\nOne student's attendance over time");
+  const perf = await call('/api/students/STU-0001/performance', { token: mgr.token });
+  check("the manager reads a student's performance -> 200",
+    perf.status === 200 && perf.json.overall.sessions > 0 && perf.json.byCourse.length >= 1,
+    JSON.stringify(perf.json && perf.json.overall));
+  check('the per-course rows add up to the overall figure',
+    perf.json.overall.attended === perf.json.byCourse.reduce((sum, row) => sum + row.attended, 0) &&
+    perf.json.overall.sessions === perf.json.byCourse.reduce((sum, row) => sum + row.sessions, 0),
+    JSON.stringify(perf.json && perf.json.overall));
+  check('the percentage is attended over sessions held',
+    perf.json.overall.percent === Math.round((perf.json.overall.attended / perf.json.overall.sessions) * 100),
+    String(perf.json.overall.percent));
+  check('six months of history come back', perf.json.monthly.length === 6, JSON.stringify(perf.json.monthly.map((m) => m.month)));
+  check('the screen says marks and grades are not recorded', /marks and grades are not recorded/i.test(perf.json.note), perf.json.note);
+  const perfTeacher = await call('/api/students/STU-0001/performance', { token: tea.token });
+  check('the teacher reads a student in their own course -> 200', perfTeacher.status === 200, String(perfTeacher.status));
+  const perfOutside = await call('/api/students/STU-0010/performance', { token: tea.token });
+  check('the teacher cannot read a student outside their courses -> 403', perfOutside.status === 403, String(perfOutside.status));
+  const perfStudent = await call('/api/students/STU-0001/performance', { token: stu.token });
+  check('a student cannot read a performance view -> 403', perfStudent.status === 403, String(perfStudent.status));
+  const perfGhost = await call('/api/students/STU-9999/performance', { token: mgr.token });
+  check('a student who does not exist -> 404', perfGhost.status === 404, String(perfGhost.status));
+
+  console.log('\nThe week as a grid');
+  const week = await call('/api/schedule/weekly', { token: mgr.token });
+  check('the manager gets seven days -> 200', week.status === 200 && week.json.days.length === 7, JSON.stringify(week.json && week.json.days.map((d) => d.weekday)));
+  check('the week starts on a Saturday', new Date(`${week.json.weekStart}T00:00:00`).getDay() === 6, week.json.weekStart);
+  check('the dated sessions sit on the grid',
+    week.json.days.some((d) => d.items.some((i) => i.kind === 'session')), JSON.stringify(week.json.days.map((d) => d.items.length)));
+  const saturday = week.json.days[0];
+  const slot = saturday.items.find((i) => i.kind === 'course' && i.courseId === 'CRS-0001');
+  check('a course slot repeats on its own day at its own time',
+    !!slot && slot.startTime === '10:00', JSON.stringify(saturday.items.map((i) => `${i.kind}:${i.startTime}`)));
+  check('every day is in time order',
+    week.json.days.every((d) => d.items.every((item, index) => index === 0 || String(d.items[index - 1].startTime) <= String(item.startTime))),
+    JSON.stringify(week.json.days.map((d) => d.items.map((i) => i.startTime))));
+  const otherWeek = await call('/api/schedule/weekly?week=2026-12-09', { token: mgr.token });
+  check('asking for a date gives that week', otherWeek.json.weekStart === '2026-12-05' && otherWeek.json.weekEnd === '2026-12-11',
+    `${otherWeek.json.weekStart}..${otherWeek.json.weekEnd}`);
+  const teaWeek = await call('/api/schedule/weekly', { token: tea.token });
+  check('a teacher sees only their own courses on the grid',
+    teaWeek.json.scope === 'my-courses' && teaWeek.json.days.every((d) => d.items.every((i) => ['CRS-0001', 'CRS-0003'].includes(i.courseId))),
+    JSON.stringify(teaWeek.json && teaWeek.json.days.map((d) => d.items.map((i) => i.courseId))));
+  const stuWeek = await call('/api/schedule/weekly', { token: stu.token });
+  check('a student cannot open the staff week -> 403', stuWeek.status === 403, String(stuWeek.status));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
