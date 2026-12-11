@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 46 requirements and a route table', meta.requirements.length === 46 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 47 requirements and a route table', meta.requirements.length === 47 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -565,6 +565,33 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('a teacher cannot use the student payment flow -> 403', teaPays.status === 403, String(teaPays.status));
   const otherCourse = await call('/api/student/payments', { method: 'POST', token: unpaidLogin.token, body: { amountEGP: 100, method: 'cash', courseId: 'CRS-0002' } });
   check('paying for a course the student is not in -> 400', otherCourse.status === 400, String(otherCourse.status));
+
+  console.log('\nThe desk edits a payment and marks it received');
+  const deskRecord = await call('/api/payments', { method: 'POST', token: sec.token, body: { studentId: 'STU-0006', amountEGP: 600, purpose: 'subscription', method: 'cash' } });
+  check('the desk records a payment -> 201 pending', deskRecord.status === 201 && deskRecord.json.payment.status === 'pending');
+  const payId = deskRecord.json.payment.id;
+  const edited = await call(`/api/payments/${payId}`, { method: 'PUT', token: sec.token, body: { amountEGP: 550, method: 'card', note: 'Corrected at the desk' } });
+  check('the secretary corrects the amount and the method -> 200', edited.status === 200 && edited.json.payment.amountEGP === 550 && edited.json.payment.method === 'card', JSON.stringify(edited.json));
+  const badAmount = await call(`/api/payments/${payId}`, { method: 'PUT', token: sec.token, body: { amountEGP: 0 } });
+  check('an amount of zero -> 400', badAmount.status === 400, String(badAmount.status));
+  const nothing = await call(`/api/payments/${payId}`, { method: 'PUT', token: sec.token, body: {} });
+  check('an edit with nothing to change -> 400', nothing.status === 400, String(nothing.status));
+  const secStatus = await call(`/api/payments/${payId}`, { method: 'PUT', token: sec.token, body: { status: 'approved' } });
+  check('the secretary cannot set the status -> 403', secStatus.status === 403, String(secStatus.status));
+  const markedPaid = await call(`/api/payments/${payId}/paid`, { method: 'POST', token: sec.token });
+  check('the secretary marks the money as received -> 200 paid', markedPaid.status === 200 && markedPaid.json.payment.status === 'paid', JSON.stringify(markedPaid.json));
+  const paidTwice = await call(`/api/payments/${payId}/paid`, { method: 'POST', token: sec.token });
+  check('marking it received twice -> 409', paidTwice.status === 409, String(paidTwice.status));
+  const position = (await call('/api/payments/status', { token: mgr.token })).json.students.find((row) => row.id === 'STU-0006');
+  check('money received but not approved still counts as waiting, not paid', position.pendingEGP > 0 && position.inHandEGP >= 550, JSON.stringify(position));
+  const approvedPaid = await call(`/api/payments/${payId}/approve`, { method: 'POST', token: mgr.token });
+  check('the manager approves a payment the desk received -> 200 approved', approvedPaid.status === 200 && approvedPaid.json.payment.status === 'approved', JSON.stringify(approvedPaid.json));
+  const editApproved = await call(`/api/payments/${payId}`, { method: 'PUT', token: sec.token, body: { amountEGP: 100 } });
+  check('the secretary cannot edit an approved payment -> 409', editApproved.status === 409, String(editApproved.status));
+  const mgrEdit = await call(`/api/payments/${payId}`, { method: 'PUT', token: mgr.token, body: { note: 'Checked against the receipt' } });
+  check('the manager can still correct it -> 200', mgrEdit.status === 200, String(mgrEdit.status));
+  const teaEdit = await call(`/api/payments/${payId}`, { method: 'PUT', token: tea.token, body: { amountEGP: 100 } });
+  check('a teacher cannot edit a payment -> 403', teaEdit.status === 403, String(teaEdit.status));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
