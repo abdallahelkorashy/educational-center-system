@@ -171,7 +171,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             225 checks against a running server (see below)
+  smoke.js             238 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -356,7 +356,7 @@ dashboard, the account and role rules (create, change a role, reset a password, 
 delete, and the student login created at registration), expenses and the profit line, and the
 metadata endpoints, the reports over a date range, the monthly parent report, and the notification
 preview, send and log, the attendance corrections, the student payment request, and the desk's
-payment edit with the three-step approval. 225 checks, all passing.
+payment edit with the three-step approval, and the course editor. 238 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -368,8 +368,6 @@ payment edit with the three-step approval. 225 checks, all passing.
   receive. Nothing claims a delivery that did not happen.
 - **Participation and exam marks.** Attendance is the part of the performance score this
   slice has.
-- **Creating and editing courses from the app.** The three courses are seeded; the manager's
-  course editor is outside this slice.
 - **Printable per-student reports** and a full timetable view.
 
 The Traceability page marks each of these as *Partial* or *Out of scope* rather than
@@ -378,6 +376,19 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 3 (part four): the course editor
+
+The audit's seventh gap: three seeded courses and a read-only API, so the manager could not add a
+course, set its fee or change its capacity, which the document gives him as a core job.
+
+1. **`POST`, `PUT` and `DELETE /api/courses`**, manager only: name, subject, level, teacher, room,
+   weekly slot, monthly fee, seats and the centre's share.
+2. **A Courses screen for the staff.** The manager creates and edits courses, switches one off or
+   deletes it; the secretary and the teacher see the list (a teacher sees their own courses).
+3. **A course with students or sessions is not deleted**: the answer is `409` with the counts, and
+   the manager switches it off instead so the records behind it stay readable.
+4. **Traceability**: R48. **The smoke test grew from 225 to 238 checks.**
 
 ### 11 December 2026, third round, stage 3 (part three): the desk corrects a payment
 
