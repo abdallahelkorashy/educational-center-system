@@ -163,7 +163,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             65 checks against a running server (see below)
+  smoke.js             108 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -316,7 +316,7 @@ It checks the API end to end: logins and role refusals, the student role and its
 endpoints, student creation and deletion, the QR cycle (manager and teacher refused, secretary
 issues, check in → duplicate → close → refused), payments and approvals, the three money views
 per role, the teacher's refusals, the course request cycle (ask → secretary accepts → enrolled,
-refuse, and the full-room check), the dashboard, and the metadata endpoints. 80 checks, all
+refuse, and the full-room check), the dashboard, and the metadata endpoints. 108 checks, all
 passing.
 
 ## 7. What this demo does not cover
