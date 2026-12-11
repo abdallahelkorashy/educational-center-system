@@ -877,7 +877,14 @@ function money(value) {
   return Number(value || 0).toLocaleString('en-US');
 }
 
+function paymentStatusBadge(payment) {
+  if (payment.status === 'approved') return '<span class="badge green">Approved</span>';
+  if (payment.status === 'paid') return '<span class="badge indigo">Received at the desk</span>';
+  return '<span class="badge amber">Waiting for the desk</span>';
+}
+
 function paymentsRecordsTable(payments, canApprove) {
+  const role = state.user.role;
   return `
     <table>
       <thead><tr><th>Student</th><th>Course</th><th>Amount</th><th>Purpose</th><th>Method</th><th>Recorded by</th><th>Status</th><th></th></tr></thead>
@@ -888,19 +895,69 @@ function paymentsRecordsTable(payments, canApprove) {
             <td>${esc(payment.courseName)}</td>
             <td><strong>${fmtEGP(payment.amountEGP)}</strong></td>
             <td><span class="badge grey">${esc(payment.purpose)}</span></td>
-            <td>${esc(payment.method)}</td>
+            <td>${esc(payment.method)}${payment.source === 'student' ? '<span class="sub">asked for by the student</span>' : ''}</td>
             <td>${esc(payment.recordedBy)}</td>
             <td>
-              ${payment.status === 'approved'
-                ? '<span class="badge green">Approved</span>'
-                : '<span class="badge amber">Pending</span>'}
-              ${payment.approvedBy ? `<span class="sub">by ${esc(payment.approvedBy)}</span>` : ''}
+              ${paymentStatusBadge(payment)}
+              ${payment.approvedBy ? `<span class="sub">approved by ${esc(payment.approvedBy)}</span>` : ''}
+              ${payment.collectedBy ? `<span class="sub">received by ${esc(payment.collectedBy)}</span>` : ''}
             </td>
-            <td>${canApprove && payment.status === 'pending'
-              ? `<button class="btn small" data-approve="${payment.id}">Approve</button>` : ''}</td>
+            <td>
+              ${canApprove && payment.status !== 'approved'
+                ? `<button class="btn small" data-approve="${payment.id}">Approve</button>` : ''}
+              ${role === 'secretary' && payment.status === 'pending'
+                ? `<button class="btn ghost small" data-mark-paid="${payment.id}">Money received</button>` : ''}
+              ${(role === 'manager' || (role === 'secretary' && payment.status !== 'approved'))
+                ? `<button class="btn ghost small" data-edit-payment="${payment.id}">Edit</button>` : ''}
+            </td>
           </tr>`).join('') : '<tr><td colspan="8" class="empty">No payment recorded this month.</td></tr>'}
       </tbody>
     </table>`;
+}
+
+// Correcting a payment: the amount, the purpose, the method, the note or the
+// date. The secretary may do it while the payment is not yet approved; the
+// manager may do it at any time.
+function openEditPayment(payment) {
+  const localPaidAt = new Date(new Date(payment.paidAt).getTime() - new Date(payment.paidAt).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  openModal({
+    title: `Correct the payment of ${payment.studentName}`,
+    subtitle: 'The correction is stored with your name and the time.',
+    submitLabel: 'Save correction',
+    body: `
+      <div class="form-grid">
+        <div class="field"><label>Amount (EGP)</label><input class="input" name="amountEGP" type="number" min="1" value="${payment.amountEGP}" required></div>
+        <div class="field"><label>Purpose</label>
+          <select class="input" name="purpose">
+            ${['subscription', 'lesson', 'test'].map((p) => `<option value="${p}" ${payment.purpose === p ? 'selected' : ''}>${p}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Method</label>
+          <select class="input" name="method">
+            ${['cash', 'card', 'transfer'].map((m) => `<option value="${m}" ${payment.method === m ? 'selected' : ''}>${m}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field"><label>Paid on</label>
+          <input class="input" type="datetime-local" name="paidAt" value="${localPaidAt}">
+        </div>
+        <div class="field full"><label>Note</label><input class="input" name="note" value="${esc(payment.note || '')}"></div>
+      </div>`,
+    onSubmit: async (form) => {
+      const data = Object.fromEntries(form.entries());
+      await api(`/api/payments/${payment.id}`, {
+        method: 'PUT',
+        body: {
+          amountEGP: Number(data.amountEGP),
+          purpose: data.purpose,
+          method: data.method,
+          note: data.note,
+          paidAt: data.paidAt ? new Date(data.paidAt).toISOString() : undefined,
+        },
+      });
+      toast('Payment corrected.', 'success');
+      await renderPayments();
+    },
+  });
 }
 
 function unpaidStudentsTable(students, canRecord) {
@@ -1106,6 +1163,28 @@ function openCentrePaymentModal(courses) {
 }
 
 function bindPaymentButtons(students, { canApprove, canReject, canAccept }) {
+  $$('[data-mark-paid]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/payments/${button.dataset.markPaid}/paid`, { method: 'POST' });
+        toast('Marked as received. The manager still approves it.', 'success');
+        await renderPayments();
+      } catch (error) {
+        toast(error.message, 'error');
+        button.disabled = false;
+      }
+    });
+  });
+
+  $$('[data-edit-payment]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const { payments } = await api('/api/payments');
+      const payment = payments.find((row) => row.id === button.dataset.editPayment);
+      if (payment) openEditPayment(payment);
+    });
+  });
+
   $$('[data-approve]').forEach((button) => {
     button.addEventListener('click', async () => {
       button.disabled = true;
