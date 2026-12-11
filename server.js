@@ -317,6 +317,8 @@ function attendanceRows(sessionId) {
         studentName: student ? student.name : '(removed)',
         checkedInAt: a.checkedInAt,
         method: a.method,
+        // A check-in saved on the phone and sent later says so on the record.
+        methodLabel: a.method === 'qr-offline' ? 'QR, sent later' : a.method === 'qr' ? 'QR scan' : 'Entered by hand',
         feeWarning: a.feeWarning,
         recordedBy: userName(a.recordedBy),
       };
@@ -1055,6 +1057,77 @@ route('POST', '/api/sessions', {
   return { status: 201, body: { session: sessionView(session) } };
 });
 
+route('PUT', '/api/sessions/:id', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Change a session: its date, time, length, room, topic, or open or closed',
+  screen: 'Attendance',
+  requirements: ['R24', 'R52'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const session = store.byId('sessions', ctx.params.id);
+  if (!session) fail(404, 'Session not found.');
+  const course = store.byId('courses', session.courseId);
+  if (ctx.user.role === 'teacher' && (!course || course.teacherId !== ctx.user.id)) {
+    fail(403, 'A teacher can only change their own sessions.');
+  }
+  const body = ctx.body || {};
+  const patch = {};
+  const taken = store.where('attendance', (a) => a.sessionId === session.id).length;
+
+  if (body.courseId !== undefined && String(body.courseId) !== session.courseId) {
+    const next = store.byId('courses', String(body.courseId));
+    if (!next) fail(400, 'The selected course does not exist.', { fields: ['courseId'] });
+    if (ctx.user.role === 'teacher' && next.teacherId !== ctx.user.id) {
+      fail(403, 'A teacher can only move a session to their own course.');
+    }
+    // Moving a session that already has check-ins would leave those records
+    // pointing at a class the students are not in.
+    if (taken) fail(409, `This session already has ${taken} check-in${taken > 1 ? 's' : ''}. A session with attendance cannot move to another course.`);
+    patch.courseId = next.id;
+  }
+  if (body.date !== undefined) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(body.date))) fail(400, 'A date in YYYY-MM-DD form is required.', { fields: ['date'] });
+    patch.date = String(body.date);
+  }
+  if (body.startTime !== undefined) {
+    if (!/^\d{2}:\d{2}$/.test(String(body.startTime))) fail(400, 'A start time in HH:MM form is required.', { fields: ['startTime'] });
+    patch.startTime = String(body.startTime);
+  }
+  if (body.durationMinutes !== undefined) {
+    const minutes = Number(body.durationMinutes);
+    if (!Number.isFinite(minutes) || minutes < 15) fail(400, 'A session has to last at least 15 minutes.', { fields: ['durationMinutes'] });
+    patch.durationMinutes = Math.round(minutes);
+  }
+  if (body.room !== undefined) patch.room = String(body.room || '').trim();
+  if (body.topic !== undefined) patch.topic = String(body.topic || '').trim();
+  if (body.status !== undefined) {
+    const status = String(body.status);
+    if (!['open', 'closed'].includes(status)) fail(400, 'The status is open or closed.', { fields: ['status'] });
+    patch.status = status;
+    if (status === 'closed' && session.status !== 'closed') {
+      // Closing is what kills the code: the QR stops working at that moment.
+      patch.closedAt = nowIso();
+      patch.closedBy = ctx.user.id;
+    }
+    if (status === 'open' && session.status === 'closed') {
+      // Reopening starts a fresh code; the old one stays dead.
+      patch.reopenedAt = nowIso();
+      patch.reopenedBy = ctx.user.id;
+      patch.qrToken = null;
+      patch.qrIssuedAt = null;
+      patch.qrExpiresAt = null;
+    }
+  }
+  if (!Object.keys(patch).length) fail(400, 'Nothing to change.', { fields: ['date', 'startTime', 'room', 'topic', 'status'] });
+  patch.updatedBy = ctx.user.id;
+  patch.updatedAt = nowIso();
+  const updated = store.update('sessions', session.id, patch);
+  const changed = Object.keys(patch).filter((key) => !['updatedBy', 'updatedAt'].includes(key));
+  audit(ctx.user.id, 'session.updated', 'sessions', session.id,
+    `Session ${session.id} changed (${changed.join(', ')})${taken ? ` with ${taken} check-in${taken > 1 ? 's' : ''}` : ''}`);
+  return { status: 200, body: { session: sessionView(updated), changed } };
+});
+
 route('GET', '/api/sessions/:id/qr', {
   roles: ['manager', 'secretary', 'teacher'],
   summary: 'The QR code a session is showing right now',
@@ -1253,6 +1326,97 @@ route('POST', '/api/attendance/checkin', {
   };
 });
 
+// --- Attendance recorded with no connection -------------------------------
+// The check-in page keeps a check-in on the phone when the server cannot be
+// reached, and sends it here when the connection comes back. The timestamp is
+// the one taken on the phone when the student scanned, so a code that has since
+// closed or expired still counts for the class it was shown in. A check-in is
+// never counted twice: the phone gives each queued item an id, and the pair of
+// student and session is unique anyway.
+
+const OFFLINE_GRACE_MINUTES = 30;
+
+function sessionWindow(session) {
+  const start = new Date(`${session.date}T${session.startTime}:00`).getTime();
+  const end = start + (Number(session.durationMinutes) || 120) * 60 * 1000;
+  return { from: start - OFFLINE_GRACE_MINUTES * 60 * 1000, to: end + OFFLINE_GRACE_MINUTES * 60 * 1000 };
+}
+
+route('POST', '/api/attendance/sync', {
+  roles: ['student'],
+  summary: 'Send the check-ins this phone saved while it had no connection',
+  screen: 'Check-in page (mobile)',
+  requirements: ['R17', 'R37', 'R53'],
+  codes: '200 OK, 400 Bad Request, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const items = Array.isArray(ctx.body && ctx.body.items) ? ctx.body.items.slice(0, 50) : [];
+  if (!items.length) fail(400, 'There is nothing to send.', { fields: ['items'] });
+
+  const results = [];
+  let synced = 0;
+  for (const item of items) {
+    const localId = String((item && item.localId) || '').slice(0, 80);
+    const token = String((item && item.token) || '');
+    const at = new Date(String((item && item.checkedInAt) || ''));
+    if (!localId || !token || Number.isNaN(at.getTime())) {
+      results.push({ localId, status: 'rejected', reason: 'The saved check-in is incomplete.' });
+      continue;
+    }
+    // Already sent under this id? Say so instead of writing a second row.
+    const sameRef = store.find('attendance', (a) => a.clientRef === localId && a.studentId === student.id);
+    if (sameRef) {
+      results.push({ localId, status: 'duplicate', attendance: { id: sameRef.id, sessionId: sameRef.sessionId, checkedInAt: sameRef.checkedInAt } });
+      continue;
+    }
+    const session = store.find('sessions', (s) => s.qrToken === token);
+    if (!session) {
+      results.push({ localId, status: 'rejected', reason: 'That QR code is not recognised, so the check-in cannot be placed.' });
+      continue;
+    }
+    if (!isEnrolled(student, session.courseId)) {
+      results.push({ localId, status: 'rejected', reason: 'You are not enrolled in that course.' });
+      continue;
+    }
+    const window = sessionWindow(session);
+    const when = at.getTime();
+    if (when < window.from || when > window.to) {
+      results.push({ localId, status: 'rejected', reason: 'The saved time is outside that class, so it cannot be recorded.' });
+      continue;
+    }
+    const existing = store.find('attendance', (a) => a.sessionId === session.id && a.studentId === student.id);
+    if (existing) {
+      results.push({ localId, status: 'duplicate', attendance: { id: existing.id, sessionId: existing.sessionId, checkedInAt: existing.checkedInAt } });
+      continue;
+    }
+    const position = feePosition(student);
+    const record = store.insert('attendance', {
+      id: store.nextId('attendance', 'ATT'),
+      sessionId: session.id,
+      studentId: student.id,
+      checkedInAt: at.toISOString(),
+      method: 'qr-offline',
+      recordedBy: ctx.user.id,
+      feeWarning: position.outstandingEGP > 0,
+      clientRef: localId,
+      syncedAt: nowIso(),
+    });
+    audit(ctx.user.id, 'attendance.synced', 'attendance', record.id,
+      `${student.name} offline check-in to ${session.id} sent at ${record.syncedAt} for ${record.checkedInAt}`);
+    synced += 1;
+    results.push({ localId, status: 'synced', attendance: { id: record.id, sessionId: session.id, checkedInAt: record.checkedInAt } });
+  }
+  return {
+    status: 200,
+    body: {
+      results,
+      synced,
+      rejected: results.filter((r) => r.status === 'rejected').length,
+      duplicates: results.filter((r) => r.status === 'duplicate').length,
+    },
+  };
+});
+
 // --- Correcting an attendance record -------------------------------------
 // A check-in can be wrong: the wrong student, the wrong time, a manual entry.
 // The desk and the manager can correct or remove one, and the correction is
@@ -1286,7 +1450,7 @@ route('PUT', '/api/attendance/:id', {
     patch.checkedInAt = when.toISOString();
   }
   if (ctx.body.method !== undefined) {
-    const methods = ['qr', 'manual'];
+    const methods = ['qr', 'manual', 'qr-offline'];
     if (!methods.includes(String(ctx.body.method))) fail(400, `The method must be one of: ${methods.join(', ')}.`, { fields: ['method'] });
     patch.method = String(ctx.body.method);
   }
