@@ -25,6 +25,7 @@ connection, no `npm install`.
 | **Payments** | One screen, three money views: the **teacher** sees their own account with the centre (what their lessons collected, their share, what they still owe); the **secretary** sees the lesson money, the centre's share, who still has to pay, and accepts or refuses the students' course requests; the **manager** sees what the teachers pay the centre (the expenses) and approves the payments students made. |
 | **Student dashboard** | The student's own screen: how many courses they are in, their absences and attendance rate, what this month costs and what is still due, their payment history, their attendance session by session, and their next class. |
 | **Courses** | The student's second tab: every course at the centre, with the ones they are in marked, and a button to ask for the rest. |
+| **Notifications** | Write to a parent: an absence notice, the monthly report or a note, by SMS or email. The message is **previewed with its exact address and words before it is sent**, and the log shows what went to whom, by which channel and when. |
 | **Reports** | A date range, a course filter, attendance and money per student and per course, **Print** (with a print stylesheet) and **Export CSV**, and the monthly report a parent gets. The manager and the secretary see the whole centre; a teacher sees their own courses. |
 | **Expenses & profit** | The manager's profit screen: revenue from the approved payments, the centre's own costs by category (rent, electricity, water, maintenance, salaries), profit as the difference, the split by category and the months on file. |
 | **Staff & accounts** | The manager's screen for every login at the centre: create an account for any role, change a role, switch one off, reset a password, delete one. The password is shown once when it is made. |
@@ -170,7 +171,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             183 checks against a running server (see below)
+  smoke.js             195 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -351,15 +352,16 @@ per role, the teacher's refusals, the course request cycle (ask → secretary ac
 refuse, and the full-room check), the check-in identity rules, the student-code rules, the
 dashboard, the account and role rules (create, change a role, reset a password, switch off,
 delete, and the student login created at registration), expenses and the profit line, and the
-metadata endpoints, the reports over a date range and the monthly parent report. 183 checks, all
-passing.
+metadata endpoints, the reports over a date range, the monthly parent report, and the notification
+preview, send and log. 195 checks, all passing.
 
 ## 7. What this demo does not cover
 
 - **Paying online.** The student asks for a course and sees what they owe; the money is still
   taken at the desk, approved by the manager. No card payment.
-- **Parent notifications by SMS or email.** Needs a provider, so it cannot work offline.
-  Every student already stores the parent phone and email.
+- **A real SMS or email gateway.** Notifications are written, previewed and logged, and a send is
+  recorded as **queued for the outbox** with the exact address, subject and body a gateway would
+  receive. Nothing claims a delivery that did not happen.
 - **Participation and exam marks.** Attendance is the part of the performance score this
   slice has.
 - **Creating and editing courses from the app.** The three courses are seeded; the manager's
@@ -372,6 +374,25 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 2 (part four): parent notifications
+
+The audit's fifth gap, and the document's headline benefit: the parents hear about an absence the
+same day. Nothing was sent before this.
+
+1. **A notifications table and a Notifications screen** (manager and secretary): pick an absence
+   notice, the monthly report or a note, choose the channel (SMS to the parent phone, email to the
+   parent address), and **preview the exact address and words before anything is sent**. Send is a
+   separate action inside the preview.
+2. **The log**: every message with its student, channel, address, subject, state, time and who sent
+   it. `GET /api/notifications`.
+3. **The monthly body is the same text the Reports screen shows**, so what the desk reads out is what
+   the parent receives.
+4. **Honesty about delivery**: no gateway is configured, so a send is recorded as queued for the
+   outbox with exactly what a gateway would receive. The screen says so; nothing claims a delivery.
+5. **`GET /api/sessions/:id/absentees`** lists who did not check in, with the parent contact, which is
+   what the absence notice is built from.
+6. **Traceability**: R44. **The smoke test grew from 183 to 195 checks.**
 
 ### 11 December 2026, third round, stage 2 (part three): reports
 
