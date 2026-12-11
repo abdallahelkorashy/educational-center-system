@@ -97,6 +97,25 @@
     }
     .btn.ghost { background: var(--card); color: var(--ink); border: 1px solid var(--line); }
     .loading { text-align: center; color: var(--muted); padding: 30px 0; font-size: 14px; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12.5px; color: var(--muted); margin-bottom: 5px; }
+    .field input {
+      width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
+      font-size: 15px; outline: none; background: var(--field); color: var(--ink);
+    }
+    .field input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79,70,229,.13); }
+    .who-line {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 12px 14px; border: 1px solid var(--line); border-radius: 13px; margin-bottom: 14px;
+    }
+    .who-line .name { font-weight: 600; color: var(--ink); font-size: 15px; }
+    .who-line .code { font-size: 11.5px; color: var(--muted); font-family: Consolas, monospace; }
+    .form-error { color: var(--red); font-size: 12.5px; margin-top: 10px; display: none; }
+    .form-error.show { display: block; }
+    .linkish {
+      background: none; border: none; color: var(--accent); font-size: 12.5px;
+      text-decoration: underline; cursor: pointer; padding: 0;
+    }
     .foot { text-align: center; color: var(--muted); font-size: 11.5px; margin-top: 18px; }
 
     /* Dark theme: the same screen, with the surfaces and text colours swapped
@@ -135,13 +154,20 @@
     <div class="card" id="card">
       <div class="loading">Reading the QR code…</div>
     </div>
-    <div class="foot">No internet needed: this page is served by the centre's own machine.</div>
+    <div class="foot">Your attendance is recorded against your own login, not the phone.</div>
   </div>
 
   <script>
+    // The QR code opens this page with the session's token. The token says which
+    // class this is; it does not say who is holding the phone. So the student
+    // signs in with their own centre account, and the server records the
+    // attendance against that account. The phone remembers the sign-in, so the
+    // next class is one tap.
     const token = new URLSearchParams(location.search).get('t');
     const card = document.getElementById('card');
+    const SAVED = 'ecs.checkin.token';
     let session = null;
+    let student = null;
 
     function esc(value) {
       return String(value === undefined || value === null ? '' : value)
@@ -158,6 +184,17 @@
       return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
     }
 
+    function savedToken() {
+      try { return localStorage.getItem(SAVED); } catch { return null; }
+    }
+
+    function remember(value) {
+      try {
+        if (value) localStorage.setItem(SAVED, value);
+        else localStorage.removeItem(SAVED);
+      } catch { /* private mode: the sign-in just does not stick */ }
+    }
+
     function errorScreen(title, message, note) {
       card.innerHTML = `
         <div class="result err">
@@ -166,6 +203,15 @@
           <p>${esc(message)}</p>
           ${note ? `<div class="note">${esc(note)}</div>` : ''}
         </div>`;
+    }
+
+    function classHeader() {
+      return `
+        <div class="session-line">
+          <h2>${esc(session.course.name)}</h2>
+          <span class="badge">Open</span>
+        </div>
+        <p class="session-meta">${esc(dayOf(session.session.date))} &middot; ${esc(session.session.startTime)} &middot; ${esc(session.course.room)} &middot; ${esc(session.session.teacherName)}</p>`;
     }
 
     async function load() {
@@ -181,53 +227,110 @@
           return;
         }
         session = data;
-        render();
       } catch {
         errorScreen('Cannot reach the centre', 'The check-in server did not answer.', 'Check that you are on the centre Wi-Fi.');
+        return;
+      }
+      await restore();
+    }
+
+    // Is this phone already signed in as a student? If so, the button is one tap.
+    async function restore() {
+      const saved = savedToken();
+      if (!saved) { signInScreen(); return; }
+      try {
+        const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${saved}` } });
+        if (!response.ok) throw new Error('expired');
+        const data = await response.json();
+        if (data.user.role !== 'student') throw new Error('not a student');
+        student = data.user;
+        readyScreen();
+      } catch {
+        remember(null);
+        signInScreen();
       }
     }
 
-    function render() {
-      const checked = new Set(session.alreadyCheckedIn);
+    function readyScreen(message) {
       card.innerHTML = `
-        <div class="session-line">
-          <h2>${esc(session.course.name)}</h2>
-          <span class="badge">Open</span>
+        ${classHeader()}
+        <div class="who-line">
+          <span>
+            <span class="name">${esc(student.name)}</span><br>
+            <span class="code">${esc(student.email)}</span>
+          </span>
+          <button class="linkish" id="switch">Not you?</button>
         </div>
-        <p class="session-meta">${esc(dayOf(session.session.date))} &middot; ${esc(session.session.startTime)} &middot; ${esc(session.course.room)} &middot; ${esc(session.session.teacherName)}</p>
-        <input class="search" id="search" placeholder="Find your name">
-        <div class="student-list" id="list"></div>`;
-
-      const list = document.getElementById('list');
-      const draw = (term = '') => {
-        const filtered = session.students.filter((s) =>
-          `${s.name} ${s.code}`.toLowerCase().includes(term.toLowerCase()));
-        list.innerHTML = filtered.length ? filtered.map((student) => {
-          const done = checked.has(student.code);
-          return `
-            <button class="student ${done ? 'done' : ''}" data-code="${esc(student.code)}" ${done ? 'disabled' : ''}>
-              <span class="who">
-                <span>${esc(student.name)}</span>
-                <span class="code">${esc(student.code)} &middot; ${esc(student.grade)}</span>
-              </span>
-              <span class="go">${done ? 'Checked in' : 'Check in'}</span>
-            </button>`;
-        }).join('') : '<div class="loading">No name matches that.</div>';
-        list.querySelectorAll('.student').forEach((button) => {
-          button.addEventListener('click', () => checkIn(button.dataset.code));
-        });
-      };
-      draw();
-      document.getElementById('search').addEventListener('input', (event) => draw(event.target.value));
+        <button class="btn" id="checkin">Check in to this class</button>
+        <div class="form-error ${message ? 'show' : ''}" id="error">${esc(message || '')}</div>
+        <div class="note" style="font-size:12.5px;color:var(--muted);margin-top:14px">
+          Your attendance is recorded against your own account, so nobody can check in for you.
+        </div>`;
+      document.getElementById('checkin').addEventListener('click', checkIn);
+      document.getElementById('switch').addEventListener('click', () => {
+        remember(null);
+        student = null;
+        signInScreen();
+      });
     }
 
-    async function checkIn(studentCode) {
+    function signInScreen(message) {
+      card.innerHTML = `
+        ${session ? classHeader() : ''}
+        <div class="field">
+          <label for="email">Your centre email</label>
+          <input id="email" type="email" autocomplete="username" placeholder="s1001@student.center.test">
+        </div>
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" type="password" autocomplete="current-password" placeholder="Your password">
+        </div>
+        <button class="btn" id="signin">Sign in and check in</button>
+        <div class="form-error ${message ? 'show' : ''}" id="error">${esc(message || '')}</div>
+        <div class="note" style="font-size:12.5px;color:var(--muted);margin-top:14px">
+          The centre gives every student a login when they register. Ask the secretary if you do not have yours.
+        </div>`;
+      const submit = async () => {
+        const email = document.getElementById('email').value.trim();
+        const password = document.getElementById('password').value;
+        const box = document.getElementById('error');
+        if (!email || !password) {
+          box.textContent = 'Enter your email and your password.';
+          box.classList.add('show');
+          return;
+        }
+        document.getElementById('signin').disabled = true;
+        try {
+          const response = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ role: 'student', email, password }),
+          });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || 'That email and password did not work.');
+          remember(data.token);
+          student = data.user;
+          await checkIn();
+        } catch (error) {
+          box.textContent = error.message;
+          box.classList.add('show');
+          const button = document.getElementById('signin');
+          if (button) button.disabled = false;
+        }
+      };
+      document.getElementById('signin').addEventListener('click', submit);
+      document.getElementById('password').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') submit();
+      });
+    }
+
+    async function checkIn() {
       card.innerHTML = '<div class="loading">Sending…</div>';
       try {
         const response = await fetch('/api/attendance/checkin', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token, studentCode }),
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${savedToken()}` },
+          body: JSON.stringify({ token }),
         });
         const data = await response.json();
         if (response.status === 201) {
@@ -237,9 +340,14 @@
             <div class="result warn">
               <div class="icon">!</div>
               <h2>Already checked in</h2>
-              <p>You checked in for this class at ${timeOf(data.checkedInAt)}.</p>
-              <button class="btn ghost" onclick="load()">Back to the list</button>
+              <p>Your attendance for this class was recorded at ${timeOf(data.checkedInAt)}.</p>
+              <button class="btn ghost" id="again">Back</button>
             </div>`;
+          document.getElementById('again').addEventListener('click', readyScreen);
+        } else if (response.status === 401) {
+          remember(null);
+          student = null;
+          signInScreen('Your session ended. Sign in again to check in.');
         } else {
           errorScreen('Not recorded', data.error || 'The check-in was refused.');
         }
@@ -256,11 +364,13 @@
           <p><strong>${esc(data.attendance.studentName)}</strong> &middot; ${esc(data.attendance.studentCode)}</p>
           <p>${timeOf(data.attendance.checkedInAt)} &middot; ${data.present} in the room now</p>
           ${data.feeWarning ? `<div class="note">${esc(data.feeMessage)}</div>` : ''}
-          <button class="btn ghost" onclick="load()">Done</button>
+          <button class="btn ghost" id="done">Done</button>
         </div>`;
+      document.getElementById('done').addEventListener('click', readyScreen);
     }
 
     load();
   </script>
 </body>
 </html>
+
