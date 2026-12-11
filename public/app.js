@@ -23,8 +23,8 @@ const DEMO = {
 };
 
 const NAV_BY_ROLE = {
-  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/finance', '#/reports', '#/staff', '#/traceability'],
-  secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/reports', '#/traceability'],
+  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/finance', '#/reports', '#/notifications', '#/staff', '#/traceability'],
+  secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/reports', '#/notifications', '#/traceability'],
   teacher: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/reports', '#/traceability'],
   student: ['#/student', '#/courses'],
 };
@@ -259,6 +259,7 @@ const PAGES = {
   '#/students': { title: 'Students', subtitle: 'Everyone registered, with their parent contacts and fee position.', render: renderStudents },
   '#/attendance': { title: 'Attendance & QR', subtitle: 'Open a session, show its QR code, watch the class check in.', render: renderAttendance },
   '#/payments': { title: 'Payments', subtitle: 'Who paid, who did not, and the manager\'s approval.', render: renderPayments },
+  '#/notifications': { title: 'Notifications', subtitle: 'What the centre sends to parents: absence notices and the monthly report, previewed before they go.', render: renderNotifications },
   '#/reports': { title: 'Reports', subtitle: 'Attendance and money between two dates, and the monthly sheet a parent gets.', render: renderReports },
   '#/finance': { title: 'Expenses & profit', subtitle: 'What the centre earned, what it cost to run, and what is left.', render: renderFinance },
   '#/staff': { title: 'Staff & accounts', subtitle: 'Every login at the centre: who they are, what they may do, and whether they can still sign in.', render: renderStaff },
@@ -1620,6 +1621,140 @@ async function renderStudentCourses() {
         },
       });
     });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Notifications to parents
+// A message is never sent from here without being previewed first: the preview
+// shows the exact address and the exact words, and Send is a separate action.
+// The log is the record of what left, to whom, by which channel and when.
+// ---------------------------------------------------------------------------
+async function renderNotifications() {
+  const [log, { students }, sessionsData] = await Promise.all([
+    api('/api/notifications'),
+    api('/api/students'),
+    api('/api/sessions'),
+  ]);
+  const sessions = sessionsData.sessions;
+
+  $('#view').innerHTML = `
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2>Write to a parent</h2>
+          <p>Pick the message, look at it, then send it. The parent's phone and email come from the student record.</p>
+        </div>
+        <span class="badge grey">${log.count} in the log</span>
+      </div>
+      <div class="card-body">
+        <div class="form-grid">
+          <div class="field"><label>Message</label>
+            <select class="input" id="n-kind">
+              <option value="absence">Absence notice</option>
+              <option value="monthly">Monthly report</option>
+              <option value="custom">A note</option>
+            </select>
+          </div>
+          <div class="field"><label>Student</label>
+            <select class="input" id="n-student">
+              ${students.map((s) => `<option value="${s.id}">${esc(s.name)} — ${esc(s.code)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" id="n-session-field"><label>Session (for an absence)</label>
+            <select class="input" id="n-session">
+              ${sessions.slice(0, 20).map((s) => `<option value="${s.id}">${esc(fmtDayFull(s.date))} ${esc(s.startTime)} — ${esc(s.courseName)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" id="n-month-field" style="display:none"><label>Month (for the monthly report)</label>
+            <input class="input" type="month" id="n-month" value="${new Date().toISOString().slice(0, 7)}">
+          </div>
+          <div class="field" id="n-note-field" style="display:none"><label>The note</label>
+            <input class="input" id="n-note" placeholder="Please come to the desk about the fee">
+          </div>
+          <div class="field"><label>Send by</label>
+            <select class="input" id="n-channel">
+              <option value="sms">SMS to the parent phone</option>
+              <option value="email">Email to the parent address</option>
+            </select>
+          </div>
+        </div>
+        <div class="qr-actions" style="margin-top:14px">
+          <button class="btn" id="n-preview">Preview the message</button>
+          <span class="muted small">Nothing is sent until you press Send in the preview.</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div><h2>What was sent to parents</h2><p>Every message, with its channel, its address and its state.</p></div>
+      </div>
+      <div class="card-body tight">
+        <table>
+          <thead><tr><th>Student</th><th>Channel</th><th>To</th><th>Message</th><th>State</th><th>When</th><th>By</th></tr></thead>
+          <tbody>
+            ${log.notifications.length ? log.notifications.map((row) => `
+              <tr>
+                <td><strong>${esc(row.studentName)}</strong><span class="sub">${esc(row.studentCode)}</span></td>
+                <td><span class="badge ${row.channel === 'email' ? 'indigo' : 'grey'}">${esc(row.channel)}</span></td>
+                <td class="mono small">${esc(row.to)}</td>
+                <td>${esc(row.subject)}<span class="sub">${esc(row.kind)}</span></td>
+                <td>${row.status === 'queued' ? '<span class="badge amber">Queued for the outbox</span>' : `<span class="badge grey">${esc(row.status)}</span>`}</td>
+                <td class="muted small">${fmtDateTime(row.queuedAt)}</td>
+                <td class="muted small">${esc(row.createdBy)}</td>
+              </tr>`).join('') : '<tr><td colspan="7" class="empty">Nothing has been sent to a parent yet.</td></tr>'}
+          </tbody>
+        </table>
+      </div>
+      <div class="card-body">
+        <div class="note-line" style="margin-top:0">
+          No SMS or email gateway is configured in this demo, so a sent message is recorded as
+          <strong>queued for the outbox</strong>: the row holds exactly what a gateway would receive. The system
+          never claims a delivery it did not make.
+        </div>
+      </div>
+    </div>`;
+
+  const kind = $('#n-kind');
+  const sync = () => {
+    $('#n-session-field').style.display = kind.value === 'absence' ? '' : 'none';
+    $('#n-month-field').style.display = kind.value === 'monthly' ? '' : 'none';
+    $('#n-note-field').style.display = kind.value === 'custom' ? '' : 'none';
+  };
+  kind.addEventListener('change', sync);
+  sync();
+
+  $('#n-preview').addEventListener('click', async () => {
+    const body = {
+      studentId: $('#n-student').value,
+      kind: kind.value,
+      channel: $('#n-channel').value,
+      sessionId: kind.value === 'absence' ? $('#n-session').value : undefined,
+      month: kind.value === 'monthly' ? $('#n-month').value : undefined,
+      note: kind.value === 'custom' ? $('#n-note').value : undefined,
+    };
+    try {
+      const preview = await api('/api/notifications/preview', { method: 'POST', body });
+      openModal({
+        title: 'Preview: what the parent will get',
+        subtitle: `${preview.channel === 'email' ? 'Email to' : 'SMS to'} ${preview.to || '(no address on file)'}`,
+        submitLabel: 'Send now',
+        body: `
+          ${preview.missing ? '<p class="form-error show">This student has no parent address for that channel, so it cannot be sent.</p>' : ''}
+          <div class="field"><label>To</label><input class="input" value="${esc(preview.to || '')}" readonly></div>
+          <div class="field"><label>Subject</label><input class="input" value="${esc(preview.subject)}" readonly></div>
+          <pre class="report-text">${esc(preview.body)}</pre>`,
+        onSubmit: async () => {
+          if (preview.missing) throw new Error('There is no address to send to.');
+          await api('/api/notifications', { method: 'POST', body });
+          toast('Message queued for the outbox and logged.', 'success');
+          await renderNotifications();
+        },
+      });
+    } catch (error) {
+      toast(error.message, 'error');
+    }
   });
 }
 
