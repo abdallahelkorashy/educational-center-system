@@ -626,6 +626,66 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const courseBackOn = await call('/api/courses/CRS-0001', { method: 'PUT', token: mgr.token, body: { active: true } });
   check('and back on', courseBackOn.status === 200 && courseBackOn.json.course.active === true);
 
+  console.log('\nThe teacher manages the class list of their own course');
+  const tea2 = (await call('/api/auth/login', { method: 'POST', body: { role: 'teacher', email: 'hany@center.test', password: 'teacher123' } })).json;
+  const list1 = await call('/api/courses/CRS-0001/students', { token: tea.token });
+  check('the teacher reads the class list of their own course -> 200',
+    list1.status === 200 && list1.json.students.length >= 5 && list1.json.course.enrolled === list1.json.students.length,
+    JSON.stringify(list1.json && list1.json.course));
+  check('the class list carries no parent number and no fee position',
+    list1.json.students.every((s) => s.parentPhone === undefined && s.feeEGP === undefined && s.parentName === undefined),
+    JSON.stringify(list1.json.students[0]));
+  const otherList = await call('/api/courses/CRS-0002/students', { token: tea.token });
+  check("a teacher reading another teacher's class list -> 403", otherList.status === 403, String(otherList.status));
+  const noCourse = await call('/api/courses/CRS-9999/students', { token: tea.token });
+  check('a course that does not exist -> 404', noCourse.status === 404, String(noCourse.status));
+
+  const addedToClass = await call('/api/courses/CRS-0001/students', { method: 'POST', token: tea.token, body: { studentId: 'STU-0009' } });
+  check('the teacher adds a registered student to their own course -> 201 active',
+    addedToClass.status === 201 && addedToClass.json.enrollment.status === 'active' && addedToClass.json.enrollment.source === 'teacher',
+    JSON.stringify(addedToClass.json));
+  const afterAdd = await call('/api/courses/CRS-0001/students', { token: tea.token });
+  check('the student is on the class list and the seat count moved',
+    afterAdd.json.students.some((s) => s.id === 'STU-0009') && afterAdd.json.course.enrolled === list1.json.course.enrolled + 1,
+    JSON.stringify(afterAdd.json.course));
+  const addedTwice = await call('/api/courses/CRS-0001/students', { method: 'POST', token: tea.token, body: { studentId: 'STU-0009' } });
+  check('adding the same student twice -> 409', addedTwice.status === 409, String(addedTwice.status));
+  const notYours = await call('/api/courses/CRS-0002/students', { method: 'POST', token: tea.token, body: { studentId: 'STU-0001' } });
+  check("a teacher adding into another teacher's course -> 403", notYours.status === 403, String(notYours.status));
+  const mgrAdd = await call('/api/courses/CRS-0001/students', { method: 'POST', token: mgr.token, body: { studentId: 'STU-0010' } });
+  check('the manager does not keep the class list -> 403', mgrAdd.status === 403, String(mgrAdd.status));
+  const ghost = await call('/api/courses/CRS-0001/students', { method: 'POST', token: tea.token, body: { studentId: 'STU-9999' } });
+  check('a student who is not registered -> 400', ghost.status === 400, String(ghost.status));
+
+  const teacherOver = await call('/api/courses/CRS-0003/students', { method: 'POST', token: tea.token, body: { studentId: 'STU-0002' } });
+  check('a teacher adding over the seat count -> 409 with the seats',
+    teacherOver.status === 409 && teacherOver.json.seats && teacherOver.json.seats.full === true, JSON.stringify(teacherOver.json));
+  const secOver = await call('/api/courses/CRS-0003/students', { method: 'POST', token: sec.token, body: { studentId: 'STU-0002', force: true } });
+  check('the secretary can still accept over the count -> 201', secOver.status === 201, JSON.stringify(secOver.json));
+
+  const stu6 = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: 's1006@student.center.test', password: 'student123' } })).json;
+  const askedPhysics = await call('/api/student/enrollments', { method: 'POST', token: stu6.token, body: { courseId: 'CRS-0002' } });
+  check('a student asks for a course -> 201 pending', askedPhysics.status === 201 && askedPhysics.json.enrollment.status === 'pending', JSON.stringify(askedPhysics.json));
+  const shortcut = await call('/api/courses/CRS-0002/students', { method: 'POST', token: tea2.token, body: { studentId: 'STU-0006' } });
+  check('the class list cannot take a student whose request waits for the secretary -> 409',
+    shortcut.status === 409 && /secretary/.test(shortcut.json.error || ''), JSON.stringify(shortcut.json));
+
+  const takenOut = await call('/api/courses/CRS-0001/students/STU-0009', { method: 'DELETE', token: tea.token });
+  check('the teacher takes a student out of their own course -> 200', takenOut.status === 200, String(takenOut.status));
+  const afterRemove = await call('/api/courses/CRS-0001/students', { token: tea.token });
+  check('the class list drops them and the seat frees up',
+    !afterRemove.json.students.some((s) => s.id === 'STU-0009') && afterRemove.json.course.enrolled === list1.json.course.enrolled,
+    JSON.stringify(afterRemove.json.course));
+  const notInIt = await call('/api/courses/CRS-0001/students/STU-0009', { method: 'DELETE', token: tea.token });
+  check('removing a student who is not in the course -> 404', notInIt.status === 404, String(notInIt.status));
+  const removeWrong = await call('/api/courses/CRS-0002/students/STU-0009', { method: 'DELETE', token: tea.token });
+  check("a teacher removing from another teacher's course -> 403", removeWrong.status === 403, String(removeWrong.status));
+  const dropPhysics = await call('/api/courses/CRS-0002/students/STU-0009', { method: 'DELETE', token: tea2.token });
+  check('the teacher of Physics can remove a student from Physics -> 200', dropPhysics.status === 200, String(dropPhysics.status));
+  const allStudents = (await call('/api/students', { token: sec.token })).json.students;
+  const row9 = allStudents.find((s) => s.id === 'STU-0009');
+  check('a student taken out of a course is no longer in it', row9 && !(row9.courses || []).some((c) => c.id === 'CRS-0002'), JSON.stringify(row9 && row9.courses));
+
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
 })();
