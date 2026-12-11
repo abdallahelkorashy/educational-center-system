@@ -109,11 +109,60 @@ function sendEmpty(res, status) {
 // Service layer: business rules
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Enrolments: one row per student per course
+// A student can be in more than one course. The row starts as 'pending' when
+// the student asks for a course from their Courses tab, and becomes 'active'
+// when the manager approves the payment for that course. students.courseId is
+// kept as the first course, so a database written before enrolments existed
+// still reads correctly.
+// ---------------------------------------------------------------------------
+function enrollmentsOf(studentId, status) {
+  return store.where('enrollments', (e) => e.studentId === studentId && (!status || e.status === status));
+}
+
+function activeCourseIds(student) {
+  const ids = enrollmentsOf(student.id, 'active').map((e) => e.courseId);
+  if (ids.length) return ids;
+  return student.courseId ? [student.courseId] : [];
+}
+
+function pendingCourseIds(student) {
+  return enrollmentsOf(student.id, 'pending').map((e) => e.courseId);
+}
+
+function courseRows(ids) {
+  return ids.map((id) => store.byId('courses', id)).filter(Boolean);
+}
+
+function enrolledStudents(courseId) {
+  return store.where('students', (s) => s.active && activeCourseIds(s).includes(courseId));
+}
+
+function isEnrolled(student, courseId) {
+  return activeCourseIds(student).includes(courseId);
+}
+
+function courseFeeTotal(student) {
+  return courseRows(activeCourseIds(student)).reduce((sum, course) => sum + Number(course.feeEGP || 0), 0);
+}
+
+// The part of a payment the centre keeps. Each course stores its own percentage.
+function centerPercent(courseId) {
+  const course = store.byId('courses', courseId);
+  const percent = course ? Number(course.centerSharePercent) : NaN;
+  return Number.isFinite(percent) ? percent : 30;
+}
+
+function centerShareOf(payment) {
+  return Math.round((Number(payment.amountEGP) * centerPercent(payment.courseId)) / 100);
+}
+
 // BR: the fee for a course is due once a month. What a student still owes is the
 // course fee minus everything the manager approved this month.
 function feePosition(student, month = monthStr()) {
-  const course = store.byId('courses', student.courseId);
-  const fee = course ? course.feeEGP : 0;
+  // The monthly fee is the sum of the courses the student is enrolled in.
+  const fee = courseFeeTotal(student);
   const approved = store
     .where('payments', (p) => p.studentId === student.id && p.month === month && p.status === 'approved')
     .reduce((sum, p) => sum + p.amountEGP, 0);
@@ -128,7 +177,7 @@ function feePosition(student, month = monthStr()) {
 }
 
 function studentView(student, month = monthStr()) {
-  const course = store.byId('courses', student.courseId);
+  const courses = courseRows(activeCourseIds(student));
   const position = feePosition(student, month);
   return {
     id: student.id,
@@ -140,8 +189,15 @@ function studentView(student, month = monthStr()) {
     parentName: student.parentName,
     parentPhone: student.parentPhone,
     parentEmail: student.parentEmail,
-    courseId: student.courseId,
-    courseName: course ? course.name : '',
+    courseId: courses.length ? courses[0].id : student.courseId,
+    courseName: courses.map((course) => course.name).join(' + '),
+    courses: courses.map((course) => ({
+      id: course.id,
+      name: course.name,
+      subject: course.subject,
+      teacherName: userName(course.teacherId),
+    })),
+    requestedCourses: courseRows(pendingCourseIds(student)).map((course) => ({ id: course.id, name: course.name })),
     enrolledAt: student.enrolledAt,
     active: student.active,
     ...position,
@@ -179,7 +235,7 @@ function sessionQrState(session) {
 
 function sessionView(session) {
   const course = store.byId('courses', session.courseId);
-  const enrolled = store.where('students', (s) => s.courseId === session.courseId && s.active).length;
+  const enrolled = enrolledStudents(session.courseId).length;
   const present = store.where('attendance', (a) => a.sessionId === session.id).length;
   return {
     id: session.id,
@@ -237,15 +293,14 @@ function dashboard(user) {
     : null;
 
   const students = store.where('students', (s) => s.active &&
-    (!teacherCourses || teacherCourses.includes(s.courseId)));
+    (!teacherCourses || activeCourseIds(s).some((id) => teacherCourses.includes(id))));
 
   const todaySessions = store.where('sessions', (s) => s.date === todayStr() &&
     (!teacherCourses || teacherCourses.includes(s.courseId)));
 
   const todaySessionIds = new Set(todaySessions.map((s) => s.id));
   const presentToday = store.where('attendance', (a) => todaySessionIds.has(a.sessionId)).length;
-  const expectedToday = todaySessions.reduce((sum, s) => sum +
-    store.where('students', (st) => st.courseId === s.courseId && st.active).length, 0);
+  const expectedToday = todaySessions.reduce((sum, s) => sum + enrolledStudents(s.courseId).length, 0);
 
   const positions = students.map((s) => studentView(s, month));
   const collected = store
@@ -254,6 +309,16 @@ function dashboard(user) {
     .reduce((sum, p) => sum + p.amountEGP, 0);
   const outstanding = positions.reduce((sum, s) => sum + s.outstandingEGP, 0);
   const pendingApprovals = store.where('payments', (p) => p.status === 'pending').length;
+  const pendingEnrolments = store.where('enrollments', (e) => e.status === 'pending').length;
+
+  // Money split: the centre keeps a percentage of every lesson, the teacher the
+  // rest, and the teacher pays that share to the centre (the manager's expenses).
+  const monthApproved = store.where('payments', (p) => p.month === month && p.status === 'approved' &&
+    (!teacherCourses || teacherCourses.includes(p.courseId)));
+  const centerShareEGP = monthApproved.reduce((sum, p) => sum + centerShareOf(p), 0);
+  const teacherPaidEGP = store.where('centerPayments', (p) => p.month === month &&
+    (!teacherCourses || teacherCourses.includes(p.courseId)))
+    .reduce((sum, p) => sum + p.amountEGP, 0);
 
   const trend = lastSevenDays().map((day) => {
     const ids = new Set(store
@@ -270,7 +335,7 @@ function dashboard(user) {
     .map((c) => ({
       courseId: c.id,
       name: c.name,
-      students: store.where('students', (s) => s.courseId === c.id && s.active).length,
+      students: enrolledStudents(c.id).length,
       feeEGP: c.feeEGP,
     }));
 
@@ -298,8 +363,12 @@ function dashboard(user) {
       expectedToday,
       attendanceRateToday: expectedToday ? Math.round((presentToday / expectedToday) * 100) : 0,
       collectedEGP: collected,
+      centerShareEGP,
+      teacherShareEGP: collected - centerShareEGP,
+      teacherPaidEGP,
       outstandingEGP: outstanding,
       pendingApprovals,
+      pendingEnrolments,
       unpaidStudents: positions.filter((p) => p.status !== 'paid').length,
     },
     trend,
@@ -556,19 +625,19 @@ route('GET', '/api/sessions/:id/qr', {
 });
 
 route('POST', '/api/sessions/:id/qr', {
-  roles: ['manager', 'secretary', 'teacher'],
-  summary: 'Generate a fresh QR code for one session',
+  // Change requested after the first demo: the secretary is the only role that
+  // issues a QR code. The manager and the teacher get 403 Forbidden from the
+  // server; they can still see a code the secretary already issued.
+  roles: ['secretary'],
+  summary: 'Issue a fresh QR code for one session (secretary only)',
   screen: 'Attendance',
-  requirements: ['R8', 'R10'],
+  requirements: ['R8', 'R10', 'R31'],
   codes: '200 OK, 403 Forbidden, 404 Not Found, 409 Conflict',
 }, async (ctx) => {
   const session = store.byId('sessions', ctx.params.id);
   if (!session) fail(404, 'Session not found.');
   if (session.status !== 'open') fail(409, 'This session is closed. Open a new session to take attendance.');
   const course = store.byId('courses', session.courseId);
-  if (ctx.user.role === 'teacher' && course.teacherId !== ctx.user.id) {
-    fail(403, 'A teacher can only take attendance for their own courses.');
-  }
 
   const token = require('crypto').randomBytes(12).toString('hex');
   // The code lives for the length of the class, and closing the session kills it.
@@ -639,7 +708,7 @@ route('GET', '/api/public/session/:token', {
       session: sessionView(session),
       course: { id: course.id, name: course.name, subject: course.subject, room: session.room },
       students: store
-        .where('students', (s) => s.courseId === session.courseId && s.active)
+        .where('students', (s) => s.active && activeCourseIds(s).includes(session.courseId))
         .map((s) => ({ code: s.code, name: s.name, grade: s.grade }))
         .sort((a, b) => a.name.localeCompare(b.name)),
       alreadyCheckedIn: attendanceRows(session.id).map((row) => row.studentCode),
@@ -668,7 +737,7 @@ route('POST', '/api/attendance/checkin', {
   if (!student) fail(404, 'That student code was not found.');
 
   // BR: a student can only attend a class they are enrolled in.
-  if (student.courseId !== session.courseId) {
+  if (!isEnrolled(student, session.courseId)) {
     fail(403, 'You are not enrolled in this course.');
   }
 
@@ -717,13 +786,19 @@ route('POST', '/api/attendance/checkin', {
 
 route('GET', '/api/payments', {
   roles: ['manager', 'secretary', 'teacher'],
-  summary: 'Payment records, newest first',
+  summary: 'Payment records this role is allowed to see, newest first',
   screen: 'Payments',
-  requirements: ['R14', 'R17'],
+  requirements: ['R14', 'R17', 'R33'],
   codes: '200 OK, 401 Unauthorized',
 }, async (ctx) => {
   const month = ctx.query.get('month') || monthStr();
-  const payments = store.where('payments', (p) => !month || p.month === month)
+  // A teacher sees the fees of their own courses only; the secretary and the
+  // manager see the whole centre.
+  const myCourses = ctx.user.role === 'teacher'
+    ? store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id)
+    : null;
+  const payments = store.where('payments', (p) => (!month || p.month === month) &&
+    (!myCourses || myCourses.includes(p.courseId)))
     .slice()
     .sort((a, b) => new Date(b.paidAt) - new Date(a.paidAt))
     .map((p) => {
@@ -734,6 +809,7 @@ route('GET', '/api/payments', {
         studentId: p.studentId,
         studentName: student ? student.name : '(removed)',
         studentCode: student ? student.code : '',
+        courseId: p.courseId,
         courseName: course ? course.name : '',
         amountEGP: p.amountEGP,
         purpose: p.purpose,
@@ -757,9 +833,19 @@ route('POST', '/api/payments', {
   requirements: ['R14', 'R16'],
   codes: '201 Created, 400 Bad Request, 404 Not Found',
 }, async (ctx) => {
-  const { studentId, amountEGP, purpose, method, note } = ctx.body;
+  const { studentId, courseId, amountEGP, purpose, method, note } = ctx.body;
   const student = store.byId('students', studentId);
   if (!student || !student.active) fail(404, 'Student not found.');
+  // A payment belongs to one course. Without one it is the student's first
+  // course, which is what the desk takes when nothing else is said. A course the
+  // student has asked for can be paid too, and that payment activates it.
+  const activeIds = activeCourseIds(student);
+  const targetCourseId = courseId ? String(courseId) : (activeIds[0] || student.courseId);
+  const course = store.byId('courses', targetCourseId);
+  if (!course) fail(400, 'The selected course does not exist.', { fields: ['courseId'] });
+  if (courseId && !activeIds.concat(pendingCourseIds(student)).includes(String(courseId))) {
+    fail(400, 'The student is not in that course and has not asked for it.', { fields: ['courseId'] });
+  }
   const amount = Number(amountEGP);
   if (!Number.isFinite(amount) || amount <= 0) fail(400, 'The amount must be a number greater than zero.', { fields: ['amountEGP'] });
   const purposes = ['subscription', 'lesson', 'test'];
@@ -770,7 +856,7 @@ route('POST', '/api/payments', {
   const payment = store.insert('payments', {
     id: store.nextId('payments', 'PAY'),
     studentId: student.id,
-    courseId: student.courseId,
+    courseId: targetCourseId,
     amountEGP: amount,
     purpose,
     method: method || 'cash',
@@ -805,6 +891,19 @@ route('POST', '/api/payments/:id/approve', {
     approvedAt: nowIso(),
   });
   const student = store.byId('students', payment.studentId);
+  // A student who asked for a course becomes enrolled when the payment for that
+  // course is approved, so the request and the money cannot disagree.
+  for (const enrollment of store.where('enrollments', (e) => e.studentId === payment.studentId &&
+    e.courseId === payment.courseId && e.status === 'pending')) {
+    store.update('enrollments', enrollment.id, {
+      status: 'active',
+      activatedAt: nowIso(),
+      activatedBy: ctx.user.id,
+    });
+    const course = store.byId('courses', enrollment.courseId);
+    audit(ctx.user.id, 'enrollment.activated', 'enrollments', enrollment.id,
+      `${student ? student.name : payment.studentId} enrolled in ${course ? course.name : enrollment.courseId}`);
+  }
   audit(ctx.user.id, 'payment.approved', 'payments', payment.id,
     `${payment.amountEGP} EGP approved for ${student ? student.name : payment.studentId}`);
   return { status: 200, body: { payment: { id: updated.id, status: updated.status, approvedAt: updated.approvedAt } } };
@@ -836,6 +935,197 @@ route('GET', '/api/payments/status', {
   };
 });
 
+// --- Course requests: a student asks, the manager activates --------------
+
+route('GET', '/api/enrollments', {
+  roles: ['manager', 'secretary'],
+  summary: 'Course requests from students, waiting for a payment and the manager',
+  screen: 'Payments',
+  requirements: ['R27', 'R32'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const status = ctx.query.get('status') || 'pending';
+  const enrollments = store.where('enrollments', (e) => !status || e.status === status)
+    .slice()
+    .sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt))
+    .map((e) => {
+      const student = store.byId('students', e.studentId);
+      const course = store.byId('courses', e.courseId);
+      return {
+        id: e.id,
+        status: e.status,
+        requestedAt: e.requestedAt,
+        activatedAt: e.activatedAt || null,
+        studentId: e.studentId,
+        studentName: student ? student.name : '(removed)',
+        studentCode: student ? student.code : '',
+        courseId: e.courseId,
+        courseName: course ? course.name : '(removed)',
+        feeEGP: course ? course.feeEGP : 0,
+      };
+    });
+  return { status: 200, body: { status, enrollments } };
+});
+
+route('POST', '/api/enrollments/:id/reject', {
+  roles: ['manager'],
+  summary: 'Refuse a course request (manager only)',
+  screen: 'Payments',
+  requirements: ['R32'],
+  codes: '200 OK, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const enrollment = store.byId('enrollments', ctx.params.id);
+  if (!enrollment) fail(404, 'Enrolment not found.');
+  if (enrollment.status !== 'pending') fail(409, `This request is already ${enrollment.status}.`);
+  const updated = store.update('enrollments', enrollment.id, {
+    status: 'rejected',
+    rejectedAt: nowIso(),
+    rejectedBy: ctx.user.id,
+  });
+  audit(ctx.user.id, 'enrollment.rejected', 'enrollments', enrollment.id, 'Course request refused');
+  return { status: 200, body: { enrollment: { id: updated.id, status: updated.status } } };
+});
+
+// --- Money, split by role -------------------------------------------------
+
+route('GET', '/api/payments/summary', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'The money this role is allowed to see, for one month',
+  screen: 'Payments',
+  requirements: ['R33', 'R15'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const month = ctx.query.get('month') || monthStr();
+  const isTeacher = ctx.user.role === 'teacher';
+  const myCourses = isTeacher
+    ? store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id)
+    : null;
+  const inScope = (courseId) => !myCourses || myCourses.includes(courseId);
+
+  const monthPayments = store.where('payments', (p) => p.month === month && inScope(p.courseId));
+  const approved = monthPayments.filter((p) => p.status === 'approved');
+  const pending = monthPayments.filter((p) => p.status === 'pending');
+  const total = (rows) => rows.reduce((sum, p) => sum + p.amountEGP, 0);
+
+  const collectedEGP = total(approved);
+  const centerShareEGP = approved.reduce((sum, p) => sum + centerShareOf(p), 0);
+  const paidToCenterEGP = store.where('centerPayments', (p) => p.month === month &&
+    (isTeacher ? p.teacherId === ctx.user.id : inScope(p.courseId)))
+    .reduce((sum, p) => sum + p.amountEGP, 0);
+
+  const byCourse = store.all('courses')
+    .filter((c) => inScope(c.id))
+    .map((c) => {
+      const rows = approved.filter((p) => p.courseId === c.id);
+      const collected = total(rows);
+      const center = rows.reduce((sum, p) => sum + centerShareOf(p), 0);
+      return {
+        courseId: c.id,
+        name: c.name,
+        teacherName: userName(c.teacherId),
+        centerSharePercent: centerPercent(c.id),
+        collectedEGP: collected,
+        centerShareEGP: center,
+        teacherShareEGP: collected - center,
+      };
+    });
+
+  const outstandingEGP = store.where('students', (s) => s.active && activeCourseIds(s).some((id) => inScope(id)))
+    .map((s) => studentView(s, month))
+    .reduce((sum, s) => sum + s.outstandingEGP, 0);
+
+  return {
+    status: 200,
+    body: {
+      month,
+      role: ctx.user.role,
+      scope: isTeacher ? 'my-courses' : 'whole-centre',
+      collectedEGP,
+      pendingEGP: total(pending),
+      approvedCount: approved.length,
+      pendingCount: pending.length,
+      centerShareEGP,
+      teacherShareEGP: collectedEGP - centerShareEGP,
+      paidToCenterEGP,
+      centerDueEGP: Math.max(0, centerShareEGP - paidToCenterEGP),
+      outstandingEGP,
+      pendingEnrolments: isTeacher ? 0 : store.where('enrollments', (e) => e.status === 'pending').length,
+      byCourse,
+    },
+  };
+});
+
+route('GET', '/api/center-payments', {
+  roles: ['manager', 'teacher'],
+  summary: 'Payments teachers made to the centre: the manager\'s expenses section',
+  screen: 'Payments',
+  requirements: ['R33'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const month = ctx.query.get('month') || '';
+  const payments = store.where('centerPayments', (p) => (!month || p.month === month) &&
+    (ctx.user.role === 'manager' || p.teacherId === ctx.user.id))
+    .slice()
+    .sort((a, b) => new Date(b.paidAt) - new Date(a.paidAt))
+    .map((p) => {
+      const teacher = store.byId('users', p.teacherId);
+      const course = store.byId('courses', p.courseId);
+      return {
+        id: p.id,
+        teacherId: p.teacherId,
+        teacherName: teacher ? teacher.name : '(removed)',
+        courseId: p.courseId,
+        courseName: course ? course.name : '',
+        month: p.month,
+        amountEGP: p.amountEGP,
+        method: p.method,
+        paidAt: p.paidAt,
+        recordedBy: userName(p.recordedBy),
+        note: p.note || '',
+      };
+    });
+  return { status: 200, body: { month: month || monthStr(), payments } };
+});
+
+route('POST', '/api/center-payments', {
+  roles: ['manager'],
+  summary: 'Record a payment a teacher made to the centre (manager only)',
+  screen: 'Payments',
+  requirements: ['R33', 'R17'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const { teacherId, courseId, amountEGP, method, note, month } = ctx.body;
+  const teacher = store.byId('users', teacherId);
+  if (!teacher || teacher.role !== 'teacher') fail(404, 'Teacher not found.');
+  const amount = Number(amountEGP);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    fail(400, 'The amount must be a number greater than zero.', { fields: ['amountEGP'] });
+  }
+  const course = store.byId('courses', courseId);
+  if (!course) fail(400, 'The selected course does not exist.', { fields: ['courseId'] });
+  if (course.teacherId !== teacher.id) {
+    fail(400, 'That course is not taught by this teacher.', { fields: ['courseId'] });
+  }
+  const methods = ['cash', 'card', 'transfer'];
+  if (method && !methods.includes(method)) {
+    fail(400, `The method must be one of: ${methods.join(', ')}.`, { fields: ['method'] });
+  }
+  const payment = store.insert('centerPayments', {
+    id: store.nextId('centerPayments', 'CPY'),
+    teacherId: teacher.id,
+    courseId: course.id,
+    month: String(month || monthStr()),
+    amountEGP: amount,
+    method: method || 'cash',
+    paidAt: nowIso(),
+    recordedBy: ctx.user.id,
+    note: String(note || ''),
+  });
+  audit(ctx.user.id, 'center.payment', 'centerPayments', payment.id,
+    `${amount} EGP received from ${teacher.name} for ${course.name}`);
+  return { status: 201, body: { payment } };
+});
+
 // --- The student's own screens: one student, their own records only ------
 // A student login carries a studentId, and every handler below starts from
 // that record. No handler takes a student id from the request, so one student
@@ -850,9 +1140,7 @@ function currentStudent(user) {
 }
 
 function studentCourses(student) {
-  const course = store.byId('courses', student.courseId);
-  if (!course) return [];
-  return [{
+  return courseRows(activeCourseIds(student)).map((course) => ({
     id: course.id,
     name: course.name,
     subject: course.subject,
@@ -861,7 +1149,7 @@ function studentCourses(student) {
     schedule: course.schedule,
     feeEGP: course.feeEGP,
     teacherName: userName(course.teacherId),
-  }];
+  }));
 }
 
 function studentPayments(student) {
@@ -886,7 +1174,8 @@ function studentPayments(student) {
 }
 
 function studentSessionRows(student) {
-  return store.where('sessions', (s) => s.courseId === student.courseId);
+  const ids = activeCourseIds(student);
+  return store.where('sessions', (s) => ids.includes(s.courseId));
 }
 
 function studentAttendanceRows(student) {
@@ -1013,6 +1302,142 @@ route('GET', '/api/student/schedule', {
       };
     });
   return { status: 200, body: { today, sessions } };
+});
+
+// The dashboard a student lands on: one request, everything on the screen.
+route('GET', '/api/student/dashboard', {
+  roles: ['student'],
+  summary: 'Everything on the student dashboard: courses, absences, fees, next session',
+  screen: 'Student dashboard',
+  requirements: ['R32', 'R27', 'R29', 'R30'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const month = monthStr();
+  const today = todayStr();
+  const rows = studentAttendanceRows(student);
+  const present = rows.filter((row) => row.present).length;
+  const upcoming = studentSessionRows(student)
+    .filter((s) => s.date >= today)
+    .slice()
+    .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`))
+    .slice(0, 8)
+    .map((s) => {
+      const course = store.byId('courses', s.courseId);
+      const record = store.find('attendance', (a) => a.sessionId === s.id && a.studentId === student.id);
+      return {
+        id: s.id,
+        date: s.date,
+        startTime: s.startTime,
+        room: s.room,
+        topic: s.topic || '',
+        courseName: course ? course.name : '',
+        teacherName: course ? userName(course.teacherId) : '',
+        status: s.status,
+        checkedIn: Boolean(record),
+      };
+    });
+
+  return {
+    status: 200,
+    body: {
+      month,
+      student: {
+        id: student.id,
+        code: student.code,
+        name: student.name,
+        grade: student.grade,
+        phone: student.phone,
+        email: student.email,
+        parentName: student.parentName,
+        parentPhone: student.parentPhone,
+        enrolledAt: student.enrolledAt,
+      },
+      courses: studentCourses(student),
+      requested: courseRows(pendingCourseIds(student)).map((course) => ({
+        id: course.id,
+        name: course.name,
+        feeEGP: course.feeEGP,
+      })),
+      fee: feePosition(student, month),
+      attendance: {
+        sessions: rows.length,
+        present,
+        absent: rows.length - present,
+        rate: rows.length ? Math.round((present / rows.length) * 100) : 0,
+        recent: rows.slice(0, 10),
+      },
+      nextSession: upcoming[0] || null,
+      upcoming,
+      payments: studentPayments(student).slice(0, 5),
+    },
+  };
+});
+
+// Every course at the centre, marked with the ones this student is in or asked
+// for: the Courses tab.
+route('GET', '/api/student/courses', {
+  roles: ['student'],
+  summary: 'Every course at the centre, with the ones the student is in',
+  screen: 'Courses',
+  requirements: ['R32', 'R27'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const enrolledIds = activeCourseIds(student);
+  const requestedIds = pendingCourseIds(student);
+  const courses = store.all('courses')
+    .filter((c) => c.active !== false)
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      subject: c.subject,
+      level: c.level,
+      room: c.room,
+      schedule: c.schedule,
+      feeEGP: c.feeEGP,
+      teacherName: userName(c.teacherId),
+      students: enrolledStudents(c.id).length,
+      enrolled: enrolledIds.includes(c.id),
+      requested: requestedIds.includes(c.id),
+    }));
+  return { status: 200, body: { month: monthStr(), courses, enrolledCount: enrolledIds.length } };
+});
+
+// A student asks for a course. The enrolment stays pending until the secretary
+// records the fee and the manager approves it.
+route('POST', '/api/student/enrollments', {
+  roles: ['student'],
+  summary: 'Ask for a course the student is not in yet',
+  screen: 'Courses',
+  requirements: ['R32', 'R27'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden, 409 Conflict',
+}, async (ctx) => {
+  const student = currentStudent(ctx.user);
+  const course = store.byId('courses', String((ctx.body && ctx.body.courseId) || ''));
+  if (!course) fail(400, 'The selected course does not exist.', { fields: ['courseId'] });
+  if (isEnrolled(student, course.id)) fail(409, 'You are already enrolled in this course.');
+  const waiting = store.find('enrollments', (e) => e.studentId === student.id &&
+    e.courseId === course.id && e.status === 'pending');
+  if (waiting) fail(409, 'You already asked for this course. It is waiting for the manager.');
+
+  const enrollment = store.insert('enrollments', {
+    id: store.nextId('enrollments', 'ENR'),
+    studentId: student.id,
+    courseId: course.id,
+    status: 'pending',
+    requestedAt: nowIso(),
+    requestedBy: ctx.user.id,
+  });
+  audit(ctx.user.id, 'enrollment.requested', 'enrollments', enrollment.id,
+    `${student.name} asked for ${course.name}`);
+  return {
+    status: 201,
+    body: {
+      enrollment: { ...enrollment, courseName: course.name, feeEGP: course.feeEGP },
+      message: 'Request sent. Pay the fee at the desk and the manager will activate the course.',
+    },
+  };
 });
 
 // --- Reports and metadata -------------------------------------------------
@@ -1209,3 +1634,4 @@ server.listen(PORT, () => {
   console.log('  Press Ctrl+C to stop.');
   console.log('');
 });
+

@@ -20,20 +20,25 @@ connection, no `npm install`.
 | **Login** | Pick the role (manager, secretary, teacher, student), sign in with email and password. A wrong login answers with the exact message from the document: `Invalid email or password.` |
 | **Dashboard** | Number of students, who is present today, money collected this month against what is still owed, the last seven days of attendance, and the latest recorded actions. |
 | **Students** | Search the list, see each student's parent contacts and fee position, register a new student, remove one. |
-| **Attendance & QR** | Open a class session, generate its QR code, project it, watch students appear in the list as they check in, close the session. |
+| **Attendance & QR** | Open a class session, issue its QR code (the secretary), project it, watch students appear in the list as they check in, close the session. |
 | **Check-in page** | What the QR code opens on a phone: the class list, one tap to check in, confirmation or the reason it was refused. |
-| **Payments** | Who has paid this month, who has not and by how much, record a payment, and the manager approves it. |
-| **Student dashboard** | The student's own screen: the course they are in with its teacher and monthly fee, what this month costs and what is still due, their payment history, their attendance session by session, and their upcoming classes. |
+| **Payments** | One screen, three money views: the **teacher** sees the fees of their own lessons, their share and what they owe the centre; the **secretary** sees the lesson money, the centre's share and who still has to pay; the **manager** sees what the teachers pay the centre (the expenses), approves the payments students made and the course requests. |
+| **Student dashboard** | The student's own screen: how many courses they are in, their absences and attendance rate, what this month costs and what is still due, their payment history, their attendance session by session, and their next class. |
+| **Courses** | The student's second tab: every course at the centre, with the ones they are in marked, and a button to ask for the rest. |
 | **Traceability** | Every requirement from the document mapped to the endpoint and the screen that carry it, the full API list with methods and status codes, and the daily backups on disk. |
 
 Roles are enforced on the server, not by hiding menu items:
 
-- **manager** — everything, and the only role that can approve a payment or remove a student
-- **secretary** — students, attendance, payments (recorded payments wait for approval)
-- **teacher** — their own sessions and their students; no payments, no deletion
-- **student** — their own dashboard and nothing else: their course, fees, payments, attendance and
-  upcoming sessions. No staff screen and no other student's records. The QR code is still how
-  attendance is recorded in class
+- **manager** — everything, the only role that can approve a payment, activate a course request or
+  remove a student; the Payments screen is the centre's expenses section (what teachers pay it)
+- **secretary** — students, attendance, payments. **The secretary is the only role that issues a
+  QR code**; the manager and the teacher can see the code but cannot generate one. Recorded
+  payments wait for the manager's approval
+- **teacher** — their own sessions and their students, and their own money on the Payments screen:
+  what their lessons collected, their share, what they still owe the centre. No approvals, no deletion
+- **student** — their own dashboard (courses, absences, attendance rate, fees, next class) and the
+  Courses tab where they can ask for a course. No staff screen and no other student's records. The
+  QR code is still how attendance is recorded in class
 
 ---
 
@@ -93,9 +98,11 @@ student, built from the student code: `S-1001` signs in as `s1001@student.center
 
 ### Try the QR attendance flow (2 minutes)
 
-1. Sign in as **manager** (or secretary/teacher) and open **Attendance & QR**.
+1. Sign in as **secretary** and open **Attendance & QR**.
 2. Pick today's **Mathematics - Section 3** session. Its QR code is on the right; the token
-   under it is what the code contains.
+   under it is what the code contains. Sign in as the **manager** or the **teacher** and open the
+   same screen: the code is visible but there is no button to issue one, and the server would
+   answer `403` if the page tried.
 3. Click **Open check-in page**. That is the page the student's phone gets when it scans the
    code. It opens in a new tab at phone size.
 4. Pick a name and check in. Switch back to the first tab: the student appears in the
@@ -107,19 +114,32 @@ student, built from the student code: `S-1001` signs in as `s1001@student.center
 To try it with a real phone: keep the laptop and the phone on the same Wi-Fi, and use the
 `http://192.168.x.x:3000` address that the server prints at start-up.
 
-### Try the student screen (1 minute)
+### Try the student screen and a course request (2 minutes)
 
 1. Sign out, pick **Student** on the login screen, and sign in as
    `s1001@student.center.test` / `student123`.
-2. That is the student's whole workspace: their course and teacher, this month's fee and every
-   payment recorded for them, their attendance session by session with the percentage, and the
-   upcoming sessions of their course.
-3. Sign out and sign in as `s1004@student.center.test` with the same password. That student has
+2. That is the student's whole workspace: how many courses they are in, their absences and
+   attendance rate, this month's fee and every payment recorded for them, their attendance
+   session by session, and the upcoming sessions.
+3. Open **Courses**: every course at the centre, the one they are in marked *You are in*. Click
+   **Ask to join** on another one and confirm. It now shows *Requested*.
+4. Sign in as the **secretary**, open **Payments**: the request is waiting in **Course requests**.
+   Click **Record payment**, then sign in as the **manager** and click **Approve** on that payment.
+5. Sign back in as the student: the course is on the dashboard, and the monthly fee is now the sum
+   of both courses.
+6. Sign out and sign in as `s1004@student.center.test` with the same password. That student has
    not paid this month, so the fee card turns red and says *Unpaid*; nothing of the first
    student's record is visible.
-4. Try opening `#/students` in the address bar while signed in as a student: the app puts you
+7. Try opening `#/students` in the address bar while signed in as a student: the app puts you
    back on the student dashboard, and the API answers `403` anyway. The server is what enforces
    the role.
+
+### Try the three money views (1 minute)
+
+Sign in as each role and open **Payments**. The teacher sees `4,200 EGP` collected on their own
+courses, their share, and what they owe the centre. The secretary sees the same lesson money plus
+the centre's share of it. The manager sees the teachers' payments to the centre as the expenses
+section, with a **Record teacher payment** button, and approves what the students paid.
 
 ---
 
@@ -139,7 +159,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             36 checks against a running server (see below)
+  smoke.js             65 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -161,16 +181,24 @@ GET    /api/courses               courses, fees, teachers
 GET    /api/sessions              class sessions
 POST   /api/sessions              open a session
 GET    /api/sessions/:id/qr       the QR code the session is showing
-POST   /api/sessions/:id/qr       generate a new QR code for the session
+POST   /api/sessions/:id/qr       issue a new QR code (secretary only)
 POST   /api/sessions/:id/close    close the session, kill the QR code
 GET    /api/sessions/:id/attendance   who is present
 GET    /api/public/session/:token     class list for the phone page (no login)
 POST   /api/attendance/checkin       one check-in from the QR token (no login)
-GET    /api/payments              payment records
-POST   /api/payments              record a payment (waits for approval)
-POST   /api/payments/:id/approve  approve it (manager only)
+GET    /api/payments              payment records, scoped to the role
+POST   /api/payments              record a payment for a student and a course
+POST   /api/payments/:id/approve  approve it (manager only; activates a course request)
 GET    /api/payments/status       paid / partial / unpaid for every student
-GET    /api/student/profile       the signed-in student, their course and fee position
+GET    /api/payments/summary      the money this role may see, per course
+GET    /api/enrollments           course requests waiting for the manager
+POST   /api/enrollments/:id/reject    refuse a course request (manager only)
+GET    /api/center-payments       what teachers paid the centre (manager, or own rows)
+POST   /api/center-payments       record a teacher's payment to the centre (manager only)
+GET    /api/student/dashboard     everything on the student dashboard, one request
+GET    /api/student/courses       every course, with the ones the student is in
+POST   /api/student/enrollments   ask for a course
+GET    /api/student/profile       the signed-in student, their courses and fee position
 GET    /api/student/payments      their own payments and what is still due
 GET    /api/student/attendance    their own attendance record, session by session
 GET    /api/student/schedule      their upcoming sessions
@@ -184,22 +212,32 @@ Status codes used: `200`, `201`, `204`, `400`, `401`, `403`, `404`, `405`, `409`
 
 ### The database
 
-One JSON document, `data/db.json`, holding seven tables with the same shape the MySQL
+One JSON document, `data/db.json`, holding nine tables with the same shape the MySQL
 schema would have:
 
 ```
-users       id, name, email, role, passwordHash, active, createdAt,
-            studentId (student accounts only: which student row they belong to)
-courses     id, name, subject, level, feeEGP, teacherId, room, schedule
-students    id, code, name, grade, phone, email, parentName, parentPhone,
-            parentEmail, courseId, enrolledAt
-sessions    id, courseId, date, startTime, durationMinutes, room, topic, status,
-            qrToken, qrIssuedAt, qrExpiresAt, createdBy
-attendance  id, sessionId, studentId, checkedInAt, method, recordedBy, feeWarning
-payments    id, studentId, courseId, amountEGP, purpose, method, status, month,
-            paidAt, recordedBy, approvedBy, approvedAt, note
-audit       id, action, entity, entityId, actorId, at, detail
+users          id, name, email, role, passwordHash, active, createdAt,
+               studentId (student accounts only: which student row they belong to)
+courses        id, name, subject, level, feeEGP, teacherId, room, schedule,
+               centerSharePercent (the part of every lesson the centre keeps)
+students       id, code, name, grade, phone, email, parentName, parentPhone,
+               parentEmail, courseId, enrolledAt
+enrollments    id, studentId, courseId, status (active | pending | rejected),
+               requestedAt, activatedAt, activatedBy
+sessions       id, courseId, date, startTime, durationMinutes, room, topic, status,
+               qrToken, qrIssuedAt, qrExpiresAt, createdBy
+attendance     id, sessionId, studentId, checkedInAt, method, recordedBy, feeWarning
+payments       id, studentId, courseId, amountEGP, purpose, method, status, month,
+               paidAt, recordedBy, approvedBy, approvedAt, note
+centerPayments id, teacherId, courseId, month, amountEGP, method, paidAt,
+               recordedBy, note
+audit          id, action, entity, entityId, actorId, at, detail
 ```
+
+A student can be in more than one course, so `enrollments` is the list of courses they are
+in and `students.courseId` stays as the first one. A database written by an older version
+of this demo is upgraded in place on the next start: `lib/store.js` adds the new tables and
+the centre's percentage to the existing courses, so nothing on the laptop has to be deleted.
 
 Every write goes through `lib/store.js`, so moving to MySQL later means replacing that one
 file, not the API.
@@ -210,10 +248,20 @@ file, not the API.
 
 - A payment counts only after the **manager** approves it. A secretary records it as
   `pending`; a teacher or secretary asking to approve gets `403`.
+- **Only the secretary issues a QR code.** The manager and the teacher get `403` from
+  `POST /api/sessions/:id/qr`; they can still see a code the secretary issued, and closing the
+  session still kills it.
 - A QR code belongs to **one session**, expires after the length of the class, and dies
   immediately when the session is closed (`410 Gone`).
 - One check-in per student per session; a second attempt answers `409`.
 - A student can only check in to a course they are enrolled in (`403`).
+- A student asks for a course from the Courses tab; the enrolment stays `pending` until the
+  secretary records the fee **for that course** and the manager approves it. Approving the
+  payment is what activates the course, so the request and the money cannot disagree.
+- The monthly fee is the sum of the courses the student is enrolled in.
+- Every course stores the percentage the centre keeps. The teacher's Payments screen shows what
+  their lessons collected, their share and what they still owe the centre; the manager records
+  the payments teachers make to the centre, which is the expenses section.
 - **Unpaid fees do not stop a student entering.** The check-in is recorded and flagged, and
   the row shows *Fees due* on the attendance screen. The requirements document lists this
   as an open question; this is the answer the demo takes.
@@ -251,21 +299,58 @@ node test/smoke.js
 ```
 
 It checks the API end to end: logins and role refusals, the student role and its own-record
-endpoints, student creation and deletion, the QR cycle (generate → check in → duplicate →
-close → refused), payments and approvals, the dashboard, and the metadata endpoints.
-44 checks, all passing.
+endpoints, student creation and deletion, the QR cycle (manager and teacher refused, secretary
+issues, check in → duplicate → close → refused), payments and approvals, the three money views
+per role, the course request cycle (ask → pay → approve → enrolled → refuse), the dashboard, and
+the metadata endpoints. 65 checks, all passing.
 
 ## 7. What this demo does not cover
 
-- **Expenses and profit.** The revenue side is built; expenses need their own screen.
+- **Paying online.** The student asks for a course and sees what they owe; the money is still
+  taken at the desk, approved by the manager. No card payment.
 - **Parent notifications by SMS or email.** Needs a provider, so it cannot work offline.
   Every student already stores the parent phone and email.
 - **Participation and exam marks.** Attendance is the part of the performance score this
   slice has.
-- **Paying fees online, and a student registering themselves for a course.** The student
-  dashboard shows the position and the history; money is still taken at the desk and approved
-  by the manager.
+- **Creating and editing courses from the app.** The three courses are seeded; the manager's
+  course editor is outside this slice.
 - **Printable per-student reports** and a full timetable view.
 
 The Traceability page marks each of these as *Partial* or *Out of scope* rather than
 pretending otherwise.
+
+---
+
+## 8. Change log
+
+### 11 December 2026
+
+Asked for after the first demo, and done in this version:
+
+1. **Only the secretary can generate the QR code.** `POST /api/sessions/:id/qr` accepts the
+   secretary role only, so the manager and the teacher get `403`; the button is hidden for them
+   too, and their screen says the code comes from the front desk. Closing a session, and seeing
+   the code, are unchanged.
+2. **The student dashboard, and a Courses tab.** The dashboard is one request
+   (`GET /api/student/dashboard`): the courses they are in, their absences and attendance rate,
+   the fee position, the latest payments and the next session. The Courses tab
+   (`GET /api/student/courses`) lists every course at the centre and marks the ones they are in;
+   **Ask to join** creates a pending request that the secretary sees on the Payments screen.
+3. **Payments per role.** The Payments screen now has three views: the teacher's own lesson
+   money and share, the secretary's lesson money plus the centre's share, and the manager's
+   expenses section with the payments teachers make to the centre. Each course stores the
+   percentage the centre keeps; a new `centerPayments` table records the teachers' payments.
+
+Extra changes made while going through the system:
+
+4. **A student can be in more than one course.** A new `enrollments` table; the monthly fee is
+   the sum of the courses, and check-in accepts any course the student is enrolled in.
+5. **Existing databases upgrade themselves.** `lib/store.js` migrates an old `data/db.json` on
+   start instead of asking for it to be deleted.
+6. **A money-split card on the dashboard**, so the centre's share, the teachers' share and what
+   was paid to the centre are visible at a glance.
+7. **Traceability extended**: three new requirements (R31 the secretary-only QR code, R32 the
+   student dashboard and Courses tab, R33 payments per role), the new screens, and R27 updated
+   now that a student can ask for a course.
+8. **The smoke test grew from 44 to 65 checks**, including the three role rules above.
+
