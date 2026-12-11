@@ -400,8 +400,14 @@ function dashboard(user) {
       at: entry.at,
     }));
 
+  // Revenue minus the centre's own running costs: the figure the document's
+  // problem statement is about. Only the manager sees it.
+  const expensesEGP = store.where('expenses', (e) => e.month === month).reduce((sum, e) => sum + e.amountEGP, 0);
+
   const cards = {
     students: students.length,
+    expensesEGP,
+    profitEGP: collected - expensesEGP,
     sessionsToday: todaySessions.length,
     presentToday,
     expectedToday,
@@ -418,6 +424,10 @@ function dashboard(user) {
   // A teacher's dashboard is their classes and their own account with the
   // centre. What the students still owe, and the approvals waiting at the desk,
   // are not theirs to see, so those numbers never leave the server for a teacher.
+  if (user.role !== 'manager') {
+    delete cards.expensesEGP;
+    delete cards.profitEGP;
+  }
   if (user.role === 'teacher') {
     delete cards.outstandingEGP;
     delete cards.unpaidStudents;
@@ -1539,6 +1549,181 @@ route('POST', '/api/center-payments', {
   audit(ctx.user.id, 'center.payment', 'centerPayments', payment.id,
     `${amount} EGP received from ${teacher.name} for ${course.name}`);
   return { status: 201, body: { payment } };
+});
+
+// --- Expenses and profit -------------------------------------------------
+// Requirement 6.5: profit is revenue minus rent, electricity, water,
+// maintenance and salaries. Until now the system had revenue only, and the
+// manager's "expenses" section was the teachers' share, which is a different
+// thing: that is income for the centre, not a cost.
+
+const EXPENSE_CATEGORIES = ['rent', 'electricity', 'water', 'maintenance', 'salaries', 'other'];
+
+function expenseView(row) {
+  return {
+    id: row.id,
+    category: row.category,
+    amountEGP: row.amountEGP,
+    month: row.month,
+    spentAt: row.spentAt,
+    note: row.note || '',
+    recordedBy: userName(row.recordedBy),
+  };
+}
+
+function revenueOf(month) {
+  return store.where('payments', (p) => p.month === month && p.status === 'approved')
+    .reduce((sum, p) => sum + p.amountEGP, 0);
+}
+
+function expensesOf(month) {
+  return store.where('expenses', (e) => e.month === month).reduce((sum, e) => sum + e.amountEGP, 0);
+}
+
+function financeOf(month) {
+  const rows = store.where('expenses', (e) => e.month === month);
+  const byCategory = {};
+  for (const category of EXPENSE_CATEGORIES) byCategory[category] = 0;
+  for (const row of rows) byCategory[row.category] = (byCategory[row.category] || 0) + row.amountEGP;
+  const revenueEGP = revenueOf(month);
+  const expensesEGP = rows.reduce((sum, e) => sum + e.amountEGP, 0);
+  const teacherShareEGP = store
+    .where('payments', (p) => p.month === month && p.status === 'approved')
+    .reduce((sum, p) => sum + (p.amountEGP - centerShareOf(p)), 0);
+  return {
+    month,
+    revenueEGP,
+    expensesEGP,
+    profitEGP: revenueEGP - expensesEGP,
+    marginPercent: revenueEGP ? Math.round(((revenueEGP - expensesEGP) / revenueEGP) * 100) : 0,
+    byCategory,
+    teacherShareEGP,
+    centerShareEGP: revenueEGP - teacherShareEGP,
+    entries: rows.length,
+  };
+}
+
+route('GET', '/api/expenses', {
+  roles: ['manager'],
+  summary: 'The centre\'s running costs for a month, by category',
+  screen: 'Expenses & profit',
+  requirements: ['R40'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const month = ctx.query.get('month') || monthStr();
+  const expenses = store.where('expenses', (e) => e.month === month)
+    .slice()
+    .sort((a, b) => new Date(b.spentAt) - new Date(a.spentAt))
+    .map(expenseView);
+  return { status: 200, body: { month, categories: EXPENSE_CATEGORIES, expenses } };
+});
+
+route('POST', '/api/expenses', {
+  roles: ['manager'],
+  summary: 'Record a centre expense (manager only)',
+  screen: 'Expenses & profit',
+  requirements: ['R40'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden',
+}, async (ctx) => {
+  const { category, amountEGP, month, spentAt, note } = ctx.body;
+  if (!EXPENSE_CATEGORIES.includes(String(category))) {
+    fail(400, `The category must be one of: ${EXPENSE_CATEGORIES.join(', ')}.`, { fields: ['category'] });
+  }
+  const amount = Number(amountEGP);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    fail(400, 'The amount must be a number greater than zero.', { fields: ['amountEGP'] });
+  }
+  const when = spentAt ? String(spentAt) : nowIso();
+  const row = store.insert('expenses', {
+    id: store.nextId('expenses', 'EXP'),
+    category: String(category),
+    amountEGP: amount,
+    month: String(month || monthStr(new Date(when))),
+    spentAt: when,
+    note: String(note || ''),
+    recordedBy: ctx.user.id,
+    createdAt: nowIso(),
+  });
+  audit(ctx.user.id, 'expense.recorded', 'expenses', row.id, `${amount} EGP ${category} recorded`);
+  return { status: 201, body: { expense: expenseView(row), finance: financeOf(row.month) } };
+});
+
+route('PUT', '/api/expenses/:id', {
+  roles: ['manager'],
+  summary: 'Correct an expense',
+  screen: 'Expenses & profit',
+  requirements: ['R40'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const row = store.byId('expenses', ctx.params.id);
+  if (!row) fail(404, 'Expense not found.');
+  const patch = {};
+  if (ctx.body.category !== undefined) {
+    if (!EXPENSE_CATEGORIES.includes(String(ctx.body.category))) {
+      fail(400, `The category must be one of: ${EXPENSE_CATEGORIES.join(', ')}.`, { fields: ['category'] });
+    }
+    patch.category = String(ctx.body.category);
+  }
+  if (ctx.body.amountEGP !== undefined) {
+    const amount = Number(ctx.body.amountEGP);
+    if (!Number.isFinite(amount) || amount <= 0) fail(400, 'The amount must be a number greater than zero.', { fields: ['amountEGP'] });
+    patch.amountEGP = amount;
+  }
+  if (ctx.body.month !== undefined) patch.month = String(ctx.body.month);
+  if (ctx.body.spentAt !== undefined) patch.spentAt = String(ctx.body.spentAt);
+  if (ctx.body.note !== undefined) patch.note = String(ctx.body.note);
+  const updated = store.update('expenses', row.id, patch);
+  audit(ctx.user.id, 'expense.updated', 'expenses', row.id, `${updated.amountEGP} EGP ${updated.category} corrected`);
+  return { status: 200, body: { expense: expenseView(updated), finance: financeOf(updated.month) } };
+});
+
+route('DELETE', '/api/expenses/:id', {
+  roles: ['manager'],
+  summary: 'Delete an expense',
+  screen: 'Expenses & profit',
+  requirements: ['R40'],
+  codes: '204 No Content, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const row = store.byId('expenses', ctx.params.id);
+  if (!row) fail(404, 'Expense not found.');
+  store.remove('expenses', row.id);
+  audit(ctx.user.id, 'expense.deleted', 'expenses', row.id, `${row.amountEGP} EGP ${row.category} deleted`);
+  return { status: 204 };
+});
+
+route('GET', '/api/finance/summary', {
+  roles: ['manager'],
+  summary: 'Revenue, expenses and profit for a month, with the year so far',
+  screen: 'Expenses & profit',
+  requirements: ['R40', 'R41'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const month = ctx.query.get('month') || monthStr();
+  const [year, monthNumber] = month.split('-').map(Number);
+  const months = [];
+  for (let i = 0; i < 12; i++) {
+    const d = new Date(year, monthNumber - 1 - i, 1);
+    months.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
+  }
+  const series = months
+    .map((m) => financeOf(m))
+    .filter((row) => row.revenueEGP || row.expensesEGP)
+    .reverse();
+  const yearRevenue = series.reduce((sum, row) => sum + row.revenueEGP, 0);
+  const yearExpenses = series.reduce((sum, row) => sum + row.expensesEGP, 0);
+  return {
+    status: 200,
+    body: {
+      month,
+      finance: financeOf(month),
+      series,
+      year: {
+        revenueEGP: yearRevenue,
+        expensesEGP: yearExpenses,
+        profitEGP: yearRevenue - yearExpenses,
+      },
+    },
+  };
 });
 
 // --- The student's own screens: one student, their own records only ------
