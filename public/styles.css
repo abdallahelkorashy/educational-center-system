@@ -653,6 +653,21 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   font-weight: 700;
 }
 .fee-strip .cell .v { font-size: 15.5px; font-weight: 600; color: var(--ink); margin-top: 2px; }
+
+/* A course card in the student's Courses tab: two columns of label + value. */
+.course-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 18px;
+}
+.course-meta .k {
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  font-weight: 700;
+}
+.course-meta .v { font-size: 14.5px; font-weight: 600; color: var(--ink); margin-top: 2px; }
 .note-line { font-size: 12.5px; color: var(--muted); margin-top: 12px; }
 .session-item.static { cursor: default; }
 .session-item.static:hover { border-color: var(--line); }
@@ -769,3 +784,4 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   .grid.cols-2, .grid.cols-3, .grid.cols-4 { grid-template-columns: 1fr; }
   .form-grid { grid-template-columns: 1fr; }
 }
+
