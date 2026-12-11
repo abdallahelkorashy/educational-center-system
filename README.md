@@ -25,6 +25,7 @@ connection, no `npm install`.
 | **Payments** | One screen, three money views: the **teacher** sees their own account with the centre (what their lessons collected, their share, what they still owe); the **secretary** sees the lesson money, the centre's share, who still has to pay, and accepts or refuses the students' course requests; the **manager** sees what the teachers pay the centre (the expenses) and approves the payments students made. |
 | **Student dashboard** | The student's own screen: how many courses they are in, their absences and attendance rate, what this month costs and what is still due, their payment history, their attendance session by session, and their next class. |
 | **Courses** | The student's second tab: every course at the centre, with the ones they are in marked, and a button to ask for the rest. |
+| **Expenses & profit** | The manager's profit screen: revenue from the approved payments, the centre's own costs by category (rent, electricity, water, maintenance, salaries), profit as the difference, the split by category and the months on file. |
 | **Staff & accounts** | The manager's screen for every login at the centre: create an account for any role, change a role, switch one off, reset a password, delete one. The password is shown once when it is made. |
 | **Traceability** | Every requirement from the document mapped to the endpoint and the screen that carry it, the full API list with methods and status codes, and the daily backups on disk. |
 
@@ -168,7 +169,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             154 checks against a running server (see below)
+  smoke.js             170 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -307,6 +308,10 @@ file, not the API.
 - **Accounts are managed, not seeded.** Only the manager reaches `/api/users`. The last active
   manager cannot be switched off or deleted, a teacher who still teaches a course cannot be
   deleted, and switching an account off or resetting its password ends its open sessions.
+- **Profit is revenue minus the centre's own costs.** Revenue is the approved student payments of the
+  month; the costs are recorded by category (rent, electricity, water, maintenance, salaries) and the
+  manager's dashboard and Expenses & profit screen show the difference. The payments the teachers
+  hand in are **income**, not a cost, and stay on the Payments screen as their own figure.
 - The database is copied to `data/backups/db-YYYY-MM-DD.json` once a day.
 
 ---
@@ -344,8 +349,8 @@ issues, check in → duplicate → close → refused), payments and approvals, t
 per role, the teacher's refusals, the course request cycle (ask → secretary accepts → enrolled,
 refuse, and the full-room check), the check-in identity rules, the student-code rules, the
 dashboard, the account and role rules (create, change a role, reset a password, switch off,
-delete, and the student login created at registration), and the metadata endpoints. 154 checks,
-all passing.
+delete, and the student login created at registration), expenses and the profit line, and the
+metadata endpoints. 170 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -365,6 +370,23 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 2 (part two): expenses and profit
+
+The audit's sixth gap: the system had revenue only, so nobody could answer "what is the actual
+profit", which is the problem statement of the whole document.
+
+1. **A new `expenses` table and screen.** Categories rent, electricity, water, maintenance, salaries
+   (and other), recorded and corrected by the manager, per month.
+2. **Profit.** `GET /api/finance/summary` returns revenue (approved payments), expenses, the profit
+   and the margin, the split by category, and the months on file. The manager's dashboard carries the
+   same profit line; the secretary and the teacher do not see it.
+3. **The two kinds of money are now separate.** What the teachers pay the centre is income and stays
+   on the Payments screen, relabelled "money the teachers paid the centre"; the centre's own costs
+   are on Expenses & profit. The old screen called the teachers' payments "expenses", which was wrong.
+4. **Traceability**: R40 (expenses by category) and R41 (profit) with the new screen.
+5. **The smoke test grew from 154 to 170 checks**, including that an expense lowers the profit by its
+   amount and that deleting it puts the profit back.
 
 ### 11 December 2026, third round, stage 2 (part one): accounts and roles
 
