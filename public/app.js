@@ -705,6 +705,7 @@ async function loadSessionPanel(sessionId) {
           <div class="qr-actions">
             <a class="btn ghost" href="${esc(qrData.checkInUrl)}" target="_blank" rel="noopener">Open check-in page</a>
             ${canIssueQr ? '<button class="btn" id="regen-qr">Generate new code</button>' : ''}
+            <button class="btn ghost" id="edit-session">Change session</button>
             <button class="btn danger" id="close-session">Close session</button>
           </div>
           ${canIssueQr ? '' : '<div class="note-line">Only the secretary issues the QR code. This one was issued at the front desk.</div>'}
@@ -714,10 +715,14 @@ async function loadSessionPanel(sessionId) {
             : 'The secretary has not issued a QR code for this session yet.<br>Only the secretary can generate one.'}</div>
           <div class="qr-actions">
             ${canIssueQr ? '<button class="btn" id="regen-qr">Generate QR code</button>' : ''}
+            <button class="btn ghost" id="edit-session">Change session</button>
             <button class="btn danger" id="close-session">Close session</button>
           </div>
         ` : `
           <div class="placeholder-qr">This session is closed.<br>Its QR code no longer works.</div>
+          <div class="qr-actions">
+            <button class="btn ghost" id="edit-session">Change session</button>
+          </div>
         `}
       </div>
     </div>
@@ -753,6 +758,47 @@ async function loadSessionPanel(sessionId) {
       }
     });
   }
+  const editSession = $('#edit-session');
+  if (editSession) {
+    editSession.addEventListener('click', () => openModal({
+      title: 'Change this session',
+      subtitle: 'The date, the time, the room and the topic. Closing it kills the QR code.',
+      submitLabel: 'Save session',
+      body: `
+        <div class="form-grid">
+          <div class="field"><label>Date</label><input class="input" name="date" type="date" value="${esc(session.date)}" required></div>
+          <div class="field"><label>Start time</label><input class="input" name="startTime" type="time" value="${esc(session.startTime)}" required></div>
+          <div class="field"><label>Duration (minutes)</label><input class="input" name="durationMinutes" type="number" min="15" value="${session.durationMinutes || 120}"></div>
+          <div class="field"><label>Room</label><input class="input" name="room" value="${esc(session.room || '')}"></div>
+          <div class="field full"><label>Topic</label><input class="input" name="topic" value="${esc(session.topic || '')}"></div>
+          <div class="field"><label>State</label>
+            <select class="input" name="status">
+              <option value="open" ${session.status === 'open' ? 'selected' : ''}>Open, taking check-ins</option>
+              <option value="closed" ${session.status === 'closed' ? 'selected' : ''}>Closed</option>
+            </select>
+          </div>
+        </div>
+        ${session.status === 'closed' ? '<p class="hint">Reopening a closed session starts a fresh QR code; the old one stays dead.</p>' : ''}`,
+      onSubmit: async (form) => {
+        const data = Object.fromEntries(form.entries());
+        await api(`/api/sessions/${sessionId}`, {
+          method: 'PUT',
+          body: {
+            date: data.date,
+            startTime: data.startTime,
+            durationMinutes: Number(data.durationMinutes),
+            room: data.room,
+            topic: data.topic,
+            status: data.status,
+          },
+        });
+        toast('Session saved.', 'success');
+        await renderAttendance();
+        await loadSessionPanel(sessionId);
+      },
+    }));
+  }
+
   const close = $('#close-session');
   if (close) {
     close.addEventListener('click', async () => {
@@ -785,6 +831,7 @@ function bindAttendanceCorrections(sessionId) {
             <div class="field"><label>Method</label>
               <select class="input" name="method">
                 <option value="qr" ${button.dataset.method === 'qr' ? 'selected' : ''}>QR scan</option>
+                <option value="qr-offline" ${button.dataset.method === 'qr-offline' ? 'selected' : ''}>QR, sent later</option>
                 <option value="manual" ${button.dataset.method === 'manual' ? 'selected' : ''}>Entered by hand</option>
               </select>
             </div>
@@ -824,7 +871,7 @@ function attendanceRowHtml(rows) {
       <td><strong>${esc(row.studentName)}</strong></td>
       <td class="mono">${esc(row.studentCode)}</td>
       <td>${fmtTime(row.checkedInAt)}</td>
-      <td><span class="badge grey">${esc(row.method)}</span></td>
+      <td><span class="badge grey">${esc(row.methodLabel || row.method)}</span></td>
       <td>${row.feeWarning ? '<span class="badge amber">Fees due</span>' : '<span class="badge green">Clear</span>'}</td>
       ${state.user.role === 'teacher' ? '' : `<td>
         <button class="btn ghost small" data-fix-attendance="${row.id}" data-student="${row.studentId}" data-when="${esc(row.checkedInAt)}" data-method="${esc(row.method)}">Edit</button>
