@@ -171,7 +171,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             213 checks against a running server (see below)
+  smoke.js             225 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -263,8 +263,10 @@ file, not the API.
 
 ## 4. Business rules the code actually enforces
 
-- A payment counts only after the **manager** approves it. A secretary records it as
-  `pending`; a teacher or secretary asking to approve gets `403`.
+- A payment counts only after the **manager** approves it. It goes through three steps: `pending`
+  when the desk records it, `paid` when the secretary has the money in hand, `approved` by the
+  manager. The secretary may correct a payment until it is approved and may set it to paid, but only
+  the manager approves it or sets a status; a teacher asking to approve gets `403`.
 - **Only the secretary issues a QR code.** The manager and the teacher get `403` from
   `POST /api/sessions/:id/qr`; they can still see a code the secretary issued, and closing the
   session still kills it.
@@ -353,8 +355,8 @@ refuse, and the full-room check), the check-in identity rules, the student-code 
 dashboard, the account and role rules (create, change a role, reset a password, switch off,
 delete, and the student login created at registration), expenses and the profit line, and the
 metadata endpoints, the reports over a date range, the monthly parent report, and the notification
-preview, send and log, the attendance corrections, and the student payment request. 213 checks,
-all passing.
+preview, send and log, the attendance corrections, the student payment request, and the desk's
+payment edit with the three-step approval. 225 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -376,6 +378,21 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 3 (part three): the desk corrects a payment
+
+The audit's thirteenth gap: the secretary could not enter the payment date, could not set a payment
+to paid, and a wrongly recorded payment could only be left pending.
+
+1. **`PUT /api/payments/:id`**: the amount, the purpose, the method, the note and the paid date can be
+   corrected. The secretary may do it while the payment is not yet approved; the manager at any time.
+   Only the manager can set a status.
+2. **`POST /api/payments/:id/paid`**: the desk marks the money as received, which moves the payment
+   from `pending` to `paid`. The manager's approval is still the only thing that makes the fee count,
+   so the fee position shows received-but-unapproved money as waiting, with an `inHandEGP` figure.
+3. **On the Payments screen** the records table shows the three states, with **Money received** and
+   **Edit** for the secretary and **Approve** and **Edit** for the manager.
+4. **Traceability**: R47. **The smoke test grew from 213 to 225 checks.**
 
 ### 11 December 2026, third round, stage 3 (part two): the student pays
 
