@@ -1551,6 +1551,173 @@ route('POST', '/api/center-payments', {
   return { status: 201, body: { payment } };
 });
 
+// --- Parent notifications -------------------------------------------------
+// Requirement: the parents hear about an absence the same day, by SMS and by
+// email. No gateway is configured in this demo, so a send is recorded in the
+// notification log as queued for the outbox: the row holds the exact address,
+// subject and body a gateway would receive, and the screen says so. Nothing is
+// pretended to have been delivered.
+
+const NOTIFICATION_CHANNELS = ['sms', 'email'];
+
+function absenteesOf(session) {
+  const present = new Set(store.where('attendance', (a) => a.sessionId === session.id).map((a) => a.studentId));
+  return enrolledStudents(session.courseId).filter((student) => !present.has(student.id));
+}
+
+function notificationBody(kind, student, extra = {}) {
+  const month = extra.month || monthStr();
+  if (kind === 'absence') {
+    const session = extra.session;
+    const course = session ? store.byId('courses', session.courseId) : null;
+    const when = session ? `${session.date} at ${session.startTime}` : 'today';
+    return {
+      subject: `Absence notice - ${student.name}`,
+      body: `Dear ${student.parentName}, ${student.name} was marked absent from ${course ? course.name : 'class'} on ${when}. `
+        + 'Please contact the front desk if this is not correct.',
+    };
+  }
+  if (kind === 'monthly') {
+    // The same words the Reports screen shows for the monthly parent report: one
+    // wording, so what the desk reads out is what the parent receives.
+    const rows = studentAttendanceRows(student).filter((row) => String(row.date).slice(0, 7) === month);
+    const present = rows.filter((row) => row.present).length;
+    return {
+      subject: `Monthly report - ${student.name} - ${month}`,
+      body: parentReportText(student, month, rows, present, [], feePosition(student, month)),
+    };
+  }
+  return {
+    subject: extra.subject || `Message about ${student.name}`,
+    body: String(extra.note || ''),
+  };
+}
+
+function notificationView(row) {
+  const student = store.byId('students', row.studentId);
+  return {
+    id: row.id,
+    studentId: row.studentId,
+    studentName: student ? student.name : '(removed)',
+    studentCode: student ? student.code : '',
+    channel: row.channel,
+    to: row.to,
+    kind: row.kind,
+    subject: row.subject,
+    body: row.body,
+    status: row.status,
+    queuedAt: row.queuedAt,
+    createdBy: userName(row.createdBy),
+  };
+}
+
+// The preview: the exact words and the exact address, before anything is sent.
+route('POST', '/api/notifications/preview', {
+  roles: ['manager', 'secretary'],
+  summary: 'The message a parent would get, without sending it',
+  screen: 'Notifications',
+  requirements: ['R44'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const { studentId, kind = 'absence', sessionId, month, channel = 'sms', subject, note } = ctx.body;
+  const student = store.byId('students', String(studentId || ''));
+  if (!student) fail(404, 'Student not found.');
+  const session = sessionId ? store.byId('sessions', String(sessionId)) : null;
+  const content = notificationBody(kind, student, { session, month, subject, note });
+  const to = channel === 'email' ? student.parentEmail : student.parentPhone;
+  return {
+    status: 200,
+    body: {
+      channel,
+      to,
+      subject: content.subject,
+      body: content.body,
+      missing: channel === 'email' ? !student.parentEmail : !student.parentPhone,
+    },
+  };
+});
+
+route('GET', '/api/notifications', {
+  roles: ['manager', 'secretary'],
+  summary: 'What was sent to parents, to whom and when',
+  screen: 'Notifications',
+  requirements: ['R44'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const rows = store.all('notifications')
+    .slice()
+    .sort((a, b) => new Date(b.queuedAt) - new Date(a.queuedAt))
+    .slice(0, 200)
+    .map(notificationView);
+  return { status: 200, body: { notifications: rows, count: rows.length } };
+});
+
+route('POST', '/api/notifications', {
+  roles: ['manager', 'secretary'],
+  summary: 'Send an absence notice, a monthly report or a note to a parent',
+  screen: 'Notifications',
+  requirements: ['R44'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const { studentId, kind = 'absence', sessionId, month, channel = 'sms', subject, note } = ctx.body;
+  if (!NOTIFICATION_CHANNELS.includes(String(channel))) {
+    fail(400, `The channel must be one of: ${NOTIFICATION_CHANNELS.join(', ')}.`, { fields: ['channel'] });
+  }
+  const student = store.byId('students', String(studentId || ''));
+  if (!student) fail(404, 'Student not found.');
+  const session = sessionId ? store.byId('sessions', String(sessionId)) : null;
+  if (kind === 'absence' && sessionId && !session) fail(404, 'Session not found.');
+  const to = String((channel === 'email' ? student.parentEmail : student.parentPhone) || '').trim();
+  if (!to) {
+    fail(409, channel === 'email'
+      ? 'This student has no parent email on file.'
+      : 'This student has no parent phone on file.');
+  }
+  const content = notificationBody(kind, student, { session, month, subject, note });
+  const row = store.insert('notifications', {
+    id: store.nextId('notifications', 'NTF'),
+    studentId: student.id,
+    sessionId: session ? session.id : null,
+    channel: String(channel),
+    to,
+    kind: String(kind),
+    subject: content.subject,
+    body: content.body,
+    status: 'queued',
+    queuedAt: nowIso(),
+    createdBy: ctx.user.id,
+  });
+  audit(ctx.user.id, 'notification.queued', 'notifications', row.id,
+    `${content.subject} queued to ${to} by ${channel}`);
+  return { status: 201, body: { notification: notificationView(row) } };
+});
+
+// The absent students of one session: what the "notify the parents" action on
+// the attendance screen works from.
+route('GET', '/api/sessions/:id/absentees', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Who did not check in to a session, with the parent contact',
+  screen: 'Attendance',
+  requirements: ['R44'],
+  codes: '200 OK, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const session = store.byId('sessions', ctx.params.id);
+  if (!session) fail(404, 'Session not found.');
+  if (ctx.user.role === 'teacher') {
+    const course = store.byId('courses', session.courseId);
+    if (!course || course.teacherId !== ctx.user.id) fail(403, 'A teacher can only see their own sessions.');
+  }
+  const rows = absenteesOf(session).map((student) => ({
+    id: student.id,
+    code: student.code,
+    name: student.name,
+    parentName: student.parentName,
+    parentPhone: student.parentPhone,
+    parentEmail: student.parentEmail || '',
+  }));
+  return { status: 200, body: { session: sessionView(session), absentees: rows } };
+});
+
 // --- Reports --------------------------------------------------------------
 // One report, three audiences: the manager sees the whole centre, the
 // secretary the whole desk, the teacher only their own courses. A date range
