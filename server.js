@@ -167,14 +167,20 @@ function feePosition(student, month = monthStr()) {
   const approved = store
     .where('payments', (p) => p.studentId === student.id && p.month === month && p.status === 'approved')
     .reduce((sum, p) => sum + p.amountEGP, 0);
-  const pending = store
-    .where('payments', (p) => p.studentId === student.id && p.month === month && p.status === 'pending')
+  // Money the desk has taken but the manager has not approved yet: 'pending' is
+  // recorded at the desk, 'paid' means the cash is in hand. Neither counts as
+  // paid until the manager approves it.
+  const waiting = store
+    .where('payments', (p) => p.studentId === student.id && p.month === month && ['pending', 'paid'].includes(p.status))
+    .reduce((sum, p) => sum + p.amountEGP, 0);
+  const inHand = store
+    .where('payments', (p) => p.studentId === student.id && p.month === month && p.status === 'paid')
     .reduce((sum, p) => sum + p.amountEGP, 0);
   const outstanding = Math.max(0, fee - approved);
   let status = 'unpaid';
   if (outstanding === 0) status = 'paid';
   else if (approved > 0) status = 'partial';
-  return { feeEGP: fee, paidEGP: approved, pendingEGP: pending, outstandingEGP: outstanding, status };
+  return { feeEGP: fee, paidEGP: approved, pendingEGP: waiting, inHandEGP: inHand, outstandingEGP: outstanding, status };
 }
 
 function studentView(student, month = monthStr()) {
@@ -1240,6 +1246,9 @@ route('GET', '/api/payments', {
         recordedBy: userName(p.recordedBy),
         approvedBy: p.approvedBy ? userName(p.approvedBy) : null,
         approvedAt: p.approvedAt || null,
+        collectedBy: p.collectedBy ? userName(p.collectedBy) : null,
+        collectedAt: p.collectedAt || null,
+        source: p.source || 'desk',
         note: p.note || '',
       };
     });
@@ -1293,6 +1302,84 @@ route('POST', '/api/payments', {
     status: 201,
     body: { payment: { id: payment.id, status: payment.status, amountEGP: payment.amountEGP }, student: studentView(student) },
   };
+});
+
+route('PUT', '/api/payments/:id', {
+  roles: ['manager', 'secretary'],
+  summary: 'Correct a payment record (the secretary while it is not yet approved)',
+  screen: 'Payments',
+  requirements: ['R47'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const payment = store.byId('payments', ctx.params.id);
+  if (!payment) fail(404, 'Payment not found.');
+  const isManager = ctx.user.role === 'manager';
+  // Once the manager has approved a payment it is in the books: only the
+  // manager may still change it.
+  if (!isManager && payment.status === 'approved') {
+    fail(409, 'The manager has approved this payment. Only the manager can change it now.');
+  }
+  const patch = {};
+  if (ctx.body.amountEGP !== undefined) {
+    const amount = Number(ctx.body.amountEGP);
+    if (!Number.isFinite(amount) || amount <= 0) fail(400, 'The amount must be a number greater than zero.', { fields: ['amountEGP'] });
+    patch.amountEGP = amount;
+  }
+  if (ctx.body.purpose !== undefined) {
+    const purposes = ['subscription', 'lesson', 'test'];
+    if (!purposes.includes(String(ctx.body.purpose))) fail(400, `The purpose must be one of: ${purposes.join(', ')}.`, { fields: ['purpose'] });
+    patch.purpose = String(ctx.body.purpose);
+  }
+  if (ctx.body.method !== undefined) {
+    const methods = ['cash', 'card', 'transfer'];
+    if (!methods.includes(String(ctx.body.method))) fail(400, `The method must be one of: ${methods.join(', ')}.`, { fields: ['method'] });
+    patch.method = String(ctx.body.method);
+  }
+  if (ctx.body.note !== undefined) patch.note = String(ctx.body.note);
+  if (ctx.body.paidAt !== undefined) {
+    const when = new Date(String(ctx.body.paidAt));
+    if (Number.isNaN(when.getTime())) fail(400, 'That is not a date and time.', { fields: ['paidAt'] });
+    patch.paidAt = when.toISOString();
+  }
+  if (ctx.body.status !== undefined) {
+    if (!isManager) fail(403, 'Only the manager can set the status of a payment.');
+    const statuses = ['pending', 'paid', 'approved'];
+    if (!statuses.includes(String(ctx.body.status))) fail(400, `The status must be one of: ${statuses.join(', ')}.`, { fields: ['status'] });
+    patch.status = String(ctx.body.status);
+  }
+  if (!Object.keys(patch).length) fail(400, 'Nothing to change.', { fields: ['amountEGP', 'purpose', 'method', 'note', 'paidAt'] });
+  patch.editedBy = ctx.user.id;
+  patch.editedAt = nowIso();
+  const updated = store.update('payments', payment.id, patch);
+  const student = store.byId('students', updated.studentId);
+  audit(ctx.user.id, 'payment.edited', 'payments', updated.id,
+    `${updated.amountEGP} EGP payment of ${student ? student.name : updated.studentId} corrected`);
+  return { status: 200, body: { payment: { id: updated.id, amountEGP: updated.amountEGP, status: updated.status, method: updated.method } } };
+});
+
+// The desk takes the cash and says so: pending -> paid. The manager's approval
+// is still the only thing that makes the fee count, so this is a middle step,
+// not a shortcut past the approval.
+route('POST', '/api/payments/:id/paid', {
+  roles: ['manager', 'secretary'],
+  summary: 'Mark a payment as received at the desk (the manager still approves it)',
+  screen: 'Payments',
+  requirements: ['R47'],
+  codes: '200 OK, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const payment = store.byId('payments', ctx.params.id);
+  if (!payment) fail(404, 'Payment not found.');
+  if (payment.status === 'approved') fail(409, 'This payment is already approved.');
+  if (payment.status === 'paid') fail(409, 'This payment is already marked as received.');
+  const updated = store.update('payments', payment.id, {
+    status: 'paid',
+    collectedBy: ctx.user.id,
+    collectedAt: nowIso(),
+  });
+  const student = store.byId('students', payment.studentId);
+  audit(ctx.user.id, 'payment.collected', 'payments', payment.id,
+    `${payment.amountEGP} EGP received from ${student ? student.name : payment.studentId}, waiting for approval`);
+  return { status: 200, body: { payment: { id: updated.id, status: updated.status, collectedAt: updated.collectedAt } } };
 });
 
 route('POST', '/api/payments/:id/approve', {
@@ -2169,6 +2256,9 @@ function studentPayments(student) {
         month: p.month,
         paidAt: p.paidAt,
         approvedAt: p.approvedAt || null,
+        collectedBy: p.collectedBy ? userName(p.collectedBy) : null,
+        collectedAt: p.collectedAt || null,
+        source: p.source || 'desk',
         note: p.note || '',
       };
     });
