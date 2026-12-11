@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 37 requirements and a route table', meta.requirements.length === 37 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 39 requirements and a route table', meta.requirements.length === 39 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -346,6 +346,69 @@ async function call(path, { method = 'GET', token, body } = {}) {
     new Set(finalList.map((s) => s.code)).size === finalList.length, finalList.map((s) => s.code).join(', '));
   check('nobody took the removed student\'s code',
     finalList.filter((s) => s.code === 'S-1003').length === 0, finalList.map((s) => s.code).join(', '));
+
+  console.log('\nAccounts and roles');
+  const accounts = await call('/api/users', { token: mgr.token });
+  check('the manager lists every account -> 200', accounts.status === 200 && accounts.json.users.length >= 18, String(accounts.json && accounts.json.users.length));
+  check('the list carries the four roles', ['manager', 'secretary', 'teacher', 'student'].every((r) => accounts.json.counts[r] > 0), JSON.stringify(accounts.json.counts));
+  const secUsers = await call('/api/users', { token: sec.token });
+  check('the secretary cannot manage accounts -> 403', secUsers.status === 403, String(secUsers.status));
+  const teaUsers = await call('/api/users', { token: tea.token });
+  check('a teacher cannot manage accounts -> 403', teaUsers.status === 403, String(teaUsers.status));
+
+  const badRole = await call('/api/users', { method: 'POST', token: mgr.token, body: { name: 'X', email: 'x@center.test', role: 'owner' } });
+  check('an unknown role -> 400', badRole.status === 400, String(badRole.status));
+  const dupEmail = await call('/api/users', { method: 'POST', token: mgr.token, body: { name: 'Dup', email: 'manager@center.test', role: 'teacher' } });
+  check('an email already in use -> 409', dupEmail.status === 409, String(dupEmail.status));
+  const madeTeacher = await call('/api/users', { method: 'POST', token: mgr.token, body: { name: 'New Teacher', email: 'new.teacher@center.test', role: 'teacher' } });
+  check('the manager creates a teacher -> 201 with a password shown once', madeTeacher.status === 201 && madeTeacher.json.password && madeTeacher.json.password.length >= 6, JSON.stringify(madeTeacher.json));
+  const newTeacherLogin = await call('/api/auth/login', { method: 'POST', body: { role: 'teacher', email: 'new.teacher@center.test', password: madeTeacher.json.password } });
+  check('the new teacher can sign in with that password', newTeacherLogin.status === 200 && !!newTeacherLogin.json.token, String(newTeacherLogin.status));
+  const secMakesUser = await call('/api/users', { method: 'POST', token: sec.token, body: { name: 'Y', email: 'y@center.test', role: 'teacher' } });
+  check('the secretary cannot create an account -> 403', secMakesUser.status === 403, String(secMakesUser.status));
+
+  const changedRole = await call(`/api/users/${madeTeacher.json.user.id}`, { method: 'PUT', token: mgr.token, body: { role: 'secretary' } });
+  check('the manager changes a role -> 200', changedRole.status === 200 && changedRole.json.user.role === 'secretary', JSON.stringify(changedRole.json));
+  const wrongRoleNow = await call('/api/auth/login', { method: 'POST', body: { role: 'teacher', email: 'new.teacher@center.test', password: madeTeacher.json.password } });
+  check('the old role no longer signs in -> 401', wrongRoleNow.status === 401, String(wrongRoleNow.status));
+  const rightRoleNow = await call('/api/auth/login', { method: 'POST', body: { role: 'secretary', email: 'new.teacher@center.test', password: madeTeacher.json.password } });
+  check('the new role signs in with the same password', rightRoleNow.status === 200, String(rightRoleNow.status));
+
+  const reset = await call(`/api/users/${madeTeacher.json.user.id}/password`, { method: 'POST', token: mgr.token, body: {} });
+  check('the manager resets a password -> 200 with a new one', reset.status === 200 && reset.json.password && reset.json.password !== madeTeacher.json.password, JSON.stringify(reset.json));
+  const oldPassword = await call('/api/auth/login', { method: 'POST', body: { role: 'secretary', email: 'new.teacher@center.test', password: madeTeacher.json.password } });
+  check('the old password stops working -> 401', oldPassword.status === 401, String(oldPassword.status));
+  const newPassword = await call('/api/auth/login', { method: 'POST', body: { role: 'secretary', email: 'new.teacher@center.test', password: reset.json.password } });
+  check('the new password works', newPassword.status === 200, String(newPassword.status));
+  const killedToken = await call('/api/auth/me', { token: rightRoleNow.json.token });
+  check('a reset ends the sessions that were open -> 401', killedToken.status === 401, String(killedToken.status));
+
+  const switchedOff = await call(`/api/users/${madeTeacher.json.user.id}`, { method: 'PUT', token: mgr.token, body: { active: false } });
+  check('the manager switches an account off -> 200', switchedOff.status === 200 && switchedOff.json.user.active === false);
+  const offLogin = await call('/api/auth/login', { method: 'POST', body: { role: 'secretary', email: 'new.teacher@center.test', password: reset.json.password } });
+  check('a switched-off account cannot sign in -> 401', offLogin.status === 401, String(offLogin.status));
+
+  const myAccount = (await call('/api/auth/me', { token: mgr.token })).json.user;
+  const deleteSelf = await call(`/api/users/${myAccount.id}`, { method: 'DELETE', token: mgr.token });
+  check('the manager cannot delete their own account -> 409', deleteSelf.status === 409, String(deleteSelf.status));
+  const deletedUser = await call(`/api/users/${madeTeacher.json.user.id}`, { method: 'DELETE', token: mgr.token });
+  check('the manager deletes an account -> 204', deletedUser.status === 204, String(deletedUser.status));
+  const deletedLogin = await call('/api/auth/login', { method: 'POST', body: { role: 'secretary', email: 'new.teacher@center.test', password: reset.json.password } });
+  check('a deleted account cannot sign in -> 401', deletedLogin.status === 401, String(deletedLogin.status));
+
+  console.log('\nA student the secretary registers gets a login');
+  const registered = await call('/api/students', { method: 'POST', token: sec.token, body: {
+    name: 'Login Test', grade: 'Grade 12', phone: '0100 000 2222', email: 'login.test@student.center.test',
+    parentName: 'Login Parent', parentPhone: '0100 000 2223', courseId: 'CRS-0001' } });
+  check('registering a student -> 201 with a login', registered.status === 201 && !!registered.json.login.email && !!registered.json.login.password, JSON.stringify(registered.json && registered.json.login));
+  const studentSignIn = await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: registered.json.login.email, password: registered.json.login.password } });
+  check('the new student signs in with it', studentSignIn.status === 200 && !!studentSignIn.json.token, String(studentSignIn.status));
+  const newStudentProfile = await call('/api/student/profile', { token: studentSignIn.json.token });
+  check('and lands on their own record', newStudentProfile.status === 200 && newStudentProfile.json.student.code === registered.json.student.code, JSON.stringify(newStudentProfile.json && newStudentProfile.json.student));
+  const removeRegistered = await call(`/api/students/${registered.json.student.id}`, { method: 'DELETE', token: mgr.token });
+  check('removing the student -> 204', removeRegistered.status === 204);
+  const orphanLogin = await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: registered.json.login.email, password: registered.json.login.password } });
+  check('the login goes with the student -> 401', orphanLogin.status === 401, String(orphanLogin.status));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
