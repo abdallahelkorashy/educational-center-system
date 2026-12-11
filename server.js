@@ -1669,6 +1669,132 @@ route('POST', '/api/enrollments/:id/reject', {
   return { status: 200, body: { enrollment: { id: updated.id, status: updated.status } } };
 });
 
+// --- The class list: a teacher puts a student into their own course --------
+// The secretary still decides course *requests*: a request that is waiting for
+// her cannot be short-circuited from here. What a teacher can do is take a
+// student who is already registered at the centre into a course they teach, and
+// take one out again. Nothing here touches money: the fee stays with the desk.
+
+function courseForStaff(ctx, courseId) {
+  const course = store.byId('courses', String(courseId || ''));
+  if (!course) fail(404, 'Course not found.');
+  if (ctx.user.role === 'teacher' && course.teacherId !== ctx.user.id) {
+    fail(403, 'That course is not yours.');
+  }
+  return course;
+}
+
+function classListRow(student) {
+  // Name and code only: a teacher never sees a parent number or a fee position.
+  return { id: student.id, code: student.code, name: student.name, grade: student.grade };
+}
+
+route('GET', '/api/courses/:id/students', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'The class list of one course, with the students who could still be added',
+  screen: 'Courses',
+  requirements: ['R7', 'R27', 'R36'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const course = courseForStaff(ctx, ctx.params.id);
+  const seats = courseSeatInfo(course.id);
+  const students = enrolledStudents(course.id)
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(classListRow);
+  const candidates = store
+    .where('students', (s) => s.active && !isEnrolled(s, course.id))
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((s) => ({ ...classListRow(s), waiting: pendingCourseIds(s).includes(course.id) }));
+  return {
+    status: 200,
+    body: {
+      course: {
+        id: course.id,
+        name: course.name,
+        room: seats.room,
+        capacity: seats.capacity,
+        enrolled: seats.enrolled,
+        seatsLeft: seats.seatsLeft,
+        full: seats.full,
+      },
+      students,
+      candidates,
+    },
+  };
+});
+
+route('POST', '/api/courses/:id/students', {
+  roles: ['secretary', 'teacher'],
+  summary: 'Put a registered student into a course (its teacher, or the secretary)',
+  screen: 'Courses',
+  requirements: ['R7', 'R27', 'R36'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const course = courseForStaff(ctx, ctx.params.id);
+  if (course.active === false) fail(409, 'This course is switched off. Switch it on before adding students.');
+  const student = store.byId('students', String((ctx.body && ctx.body.studentId) || ''));
+  if (!student || !student.active) fail(400, 'Pick a registered student.', { fields: ['studentId'] });
+  if (isEnrolled(student, course.id)) fail(409, `${student.name} is already in ${course.name}.`);
+  if (pendingCourseIds(student).includes(course.id)) {
+    fail(409, `${student.name} has a course request waiting for the secretary. She decides that one, not the class list.`);
+  }
+  const seats = courseSeatInfo(course.id);
+  // Over the seat count is the secretary's call, as it is when she accepts a
+  // request: she is the one who knows the room.
+  const force = !!(ctx.body && ctx.body.force === true) && ctx.user.role !== 'teacher';
+  if (seats.full && !force) {
+    fail(409, `${seats.room || 'This course'} is full: ${seats.enrolled} of ${seats.capacity} seats taken. The secretary can accept over the count if the room takes one more.`, { seats });
+  }
+  const enrollment = store.insert('enrollments', {
+    id: store.nextId('enrollments', 'ENR'),
+    studentId: student.id,
+    courseId: course.id,
+    status: 'active',
+    requestedAt: nowIso(),
+    activatedAt: nowIso(),
+    activatedBy: ctx.user.id,
+    addedBy: ctx.user.id,
+    source: ctx.user.role === 'teacher' ? 'teacher' : 'secretary',
+  });
+  if (!student.courseId) store.update('students', student.id, { courseId: course.id });
+  audit(ctx.user.id, 'enrollment.added', 'enrollments', enrollment.id,
+    `${student.name} added to ${course.name} by the ${ctx.user.role}${seats.full ? ' (over the seat count)' : ''}`);
+  return {
+    status: 201,
+    body: {
+      enrollment: { id: enrollment.id, status: enrollment.status, source: enrollment.source },
+      seats: courseSeatInfo(course.id),
+    },
+  };
+});
+
+route('DELETE', '/api/courses/:id/students/:studentId', {
+  roles: ['secretary', 'teacher'],
+  summary: 'Take a student out of a course (its teacher, or the secretary)',
+  screen: 'Courses',
+  requirements: ['R7', 'R27'],
+  codes: '200 OK, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const course = courseForStaff(ctx, ctx.params.id);
+  const student = store.byId('students', String(ctx.params.studentId || ''));
+  if (!student) fail(404, 'Student not found.');
+  const enrollment = store.find('enrollments', (e) => e.studentId === student.id &&
+    e.courseId === course.id && e.status === 'active');
+  if (!enrollment) fail(404, `${student.name} is not in ${course.name}.`);
+  // The row is kept as 'removed', so the history and the attendance records
+  // that point at it still read.
+  store.update('enrollments', enrollment.id, { status: 'removed', removedAt: nowIso(), removedBy: ctx.user.id });
+  if (student.courseId === course.id) {
+    const left = store.where('enrollments', (e) => e.studentId === student.id && e.status === 'active').map((e) => e.courseId);
+    store.update('students', student.id, { courseId: left[0] || '' });
+  }
+  audit(ctx.user.id, 'enrollment.removed', 'enrollments', enrollment.id,
+    `${student.name} removed from ${course.name} by the ${ctx.user.role}`);
+  return { status: 200, body: { seats: courseSeatInfo(course.id), studentId: student.id } };
+});
+
 // --- Money, split by role -------------------------------------------------
 
 route('GET', '/api/payments/summary', {
