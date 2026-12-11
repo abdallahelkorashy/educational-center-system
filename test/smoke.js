@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 39 requirements and a route table', meta.requirements.length === 39 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 41 requirements and a route table', meta.requirements.length === 41 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -409,6 +409,47 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('removing the student -> 204', removeRegistered.status === 204);
   const orphanLogin = await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: registered.json.login.email, password: registered.json.login.password } });
   check('the login goes with the student -> 401', orphanLogin.status === 401, String(orphanLogin.status));
+
+  console.log('\nExpenses and profit');
+  const expensesList = await call('/api/expenses', { token: mgr.token });
+  check('the manager lists the month expenses -> 200 with the categories',
+    expensesList.status === 200 && expensesList.json.categories.includes('rent') && expensesList.json.categories.includes('salaries'),
+    JSON.stringify(expensesList.json && expensesList.json.categories));
+  const secExpenses = await call('/api/expenses', { token: sec.token });
+  check('the secretary cannot read the centre costs -> 403', secExpenses.status === 403, String(secExpenses.status));
+  const teaFinance = await call('/api/finance/summary', { token: tea.token });
+  check('a teacher cannot read the profit -> 403', teaFinance.status === 403, String(teaFinance.status));
+
+  const before = (await call('/api/finance/summary', { token: mgr.token })).json;
+  check('revenue minus expenses equals the profit',
+    before.finance.profitEGP === before.finance.revenueEGP - before.finance.expensesEGP,
+    JSON.stringify(before.finance));
+  const badCategory = await call('/api/expenses', { method: 'POST', token: mgr.token, body: { category: 'bribes', amountEGP: 100 } });
+  check('an unknown category -> 400', badCategory.status === 400, String(badCategory.status));
+  const zeroExpense = await call('/api/expenses', { method: 'POST', token: mgr.token, body: { category: 'rent', amountEGP: 0 } });
+  check('a zero expense -> 400', zeroExpense.status === 400, String(zeroExpense.status));
+  const madeExpense = await call('/api/expenses', { method: 'POST', token: mgr.token, body: { category: 'electricity', amountEGP: 500, note: 'Smoke test bill' } });
+  check('the manager records an expense -> 201', madeExpense.status === 201 && madeExpense.json.expense.amountEGP === 500, JSON.stringify(madeExpense.json && madeExpense.json.expense));
+  const after = (await call('/api/finance/summary', { token: mgr.token })).json;
+  check('the expense lowers the profit by its amount',
+    after.finance.profitEGP === before.finance.profitEGP - 500 && after.finance.expensesEGP === before.finance.expensesEGP + 500,
+    `${before.finance.profitEGP} -> ${after.finance.profitEGP}`);
+  check('the category split carries the new cost', after.finance.byCategory.electricity === before.finance.byCategory.electricity + 500, JSON.stringify(after.finance.byCategory));
+  const corrected = await call(`/api/expenses/${madeExpense.json.expense.id}`, { method: 'PUT', token: mgr.token, body: { amountEGP: 800 } });
+  check('the manager corrects an expense -> 200', corrected.status === 200 && corrected.json.expense.amountEGP === 800, JSON.stringify(corrected.json && corrected.json.expense));
+  const secExpense = await call('/api/expenses', { method: 'POST', token: sec.token, body: { category: 'rent', amountEGP: 100 } });
+  check('the secretary cannot record a cost -> 403', secExpense.status === 403, String(secExpense.status));
+  const removedExpense = await call(`/api/expenses/${madeExpense.json.expense.id}`, { method: 'DELETE', token: mgr.token });
+  check('the manager deletes an expense -> 204', removedExpense.status === 204, String(removedExpense.status));
+  const restored = (await call('/api/finance/summary', { token: mgr.token })).json;
+  check('deleting it puts the profit back', restored.finance.profitEGP === before.finance.profitEGP, `${restored.finance.profitEGP} vs ${before.finance.profitEGP}`);
+  check('the year adds the months up',
+    restored.year.profitEGP === restored.year.revenueEGP - restored.year.expensesEGP && restored.series.length >= 1,
+    JSON.stringify(restored.year));
+  const mgrDash2 = (await call('/api/dashboard', { token: mgr.token })).json;
+  check('the manager dashboard carries the profit', typeof mgrDash2.cards.profitEGP === 'number' && mgrDash2.cards.profitEGP === mgrDash2.cards.collectedEGP - mgrDash2.cards.expensesEGP, JSON.stringify(mgrDash2.cards));
+  const secDash2 = (await call('/api/dashboard', { token: sec.token })).json;
+  check('the secretary dashboard does not', secDash2.cards.profitEGP === undefined && secDash2.cards.expensesEGP === undefined, JSON.stringify(secDash2.cards));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
