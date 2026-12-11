@@ -117,6 +117,12 @@
       text-decoration: underline; cursor: pointer; padding: 0;
     }
     .foot { text-align: center; color: var(--muted); font-size: 11.5px; margin-top: 18px; }
+    .queue-note {
+      margin-top: 14px; padding: 11px 13px; border-radius: 12px; font-size: 12.5px;
+      background: var(--amber-soft); color: var(--amber); border: 1px solid transparent;
+    }
+    .queue-note strong { display: block; margin-bottom: 3px; }
+    .queue-note .linkish { color: inherit; }
 
     /* Dark theme: the same screen, with the surfaces and text colours swapped
        so a phone in dark mode does not get a white sheet in a dark room. */
@@ -184,6 +190,66 @@
       return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
     }
 
+    // A check-in made with no connection is kept on the phone and sent when the
+    // connection comes back. It is never called recorded until the centre has
+    // answered, and the server refuses to count the same one twice.
+    const QUEUE = 'ecs.checkin.queue';
+
+    function readQueue() {
+      try { return JSON.parse(localStorage.getItem(QUEUE) || '[]'); } catch { return []; }
+    }
+
+    function writeQueue(items) {
+      try { localStorage.setItem(QUEUE, JSON.stringify(items.slice(0, 50))); } catch { /* full or private mode */ }
+    }
+
+    function enqueue(entry) {
+      const items = readQueue();
+      items.push(entry);
+      writeQueue(items);
+      return items.length;
+    }
+
+    function dropFromQueue(ids) {
+      writeQueue(readQueue().filter((item) => !ids.includes(item.localId)));
+    }
+
+    function newLocalId() {
+      return `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    // Send what the phone is holding. Returns a short report for the screen.
+    async function syncQueue() {
+      const items = readQueue();
+      if (!items.length) return null;
+      const token = savedToken();
+      if (!token) return { pending: items.length, signedOut: true };
+      try {
+        const response = await fetch('/api/attendance/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ items: items.map(({ localId, token: qr, checkedInAt }) => ({ localId, token: qr, checkedInAt })) }),
+        });
+        if (response.status === 401) {
+          remember(null);
+          return { pending: items.length, signedOut: true };
+        }
+        const data = await response.json();
+        if (!response.ok) return { pending: items.length, error: data.error || 'The centre did not answer.' };
+        const done = data.results.filter((row) => row.status === 'synced' || row.status === 'duplicate').map((row) => row.localId);
+        const refused = data.results.filter((row) => row.status === 'rejected');
+        dropFromQueue(done.concat(refused.map((row) => row.localId)));
+        return {
+          synced: data.synced,
+          duplicates: data.duplicates,
+          refused: refused.map((row) => row.reason),
+          pending: readQueue().length,
+        };
+      } catch {
+        return { pending: items.length, offline: true };
+      }
+    }
+
     function savedToken() {
       try { return localStorage.getItem(SAVED); } catch { return null; }
     }
@@ -228,6 +294,21 @@
         }
         session = data;
       } catch {
+        // No connection. If this phone is already holding check-ins, say so
+        // rather than throwing the class away.
+        const waiting = readQueue().filter((item) => item.token === token);
+        if (waiting.length) {
+          card.innerHTML = `
+            <div class="result warn">
+              <div class="icon">!</div>
+              <h2>Saved on this phone</h2>
+              <p>${waiting.length} check-in${waiting.length > 1 ? 's are' : ' is'} waiting to be sent.</p>
+              <div class="note">Nothing is recorded at the centre until the phone reaches it. Keep the page open or come back when you have a signal.</div>
+              <button class="btn ghost" id="retry">Try again now</button>
+            </div>`;
+          document.getElementById('retry').addEventListener('click', () => load());
+          return;
+        }
         errorScreen('Cannot reach the centre', 'The check-in server did not answer.', 'Check that you are on the centre Wi-Fi.');
         return;
       }
@@ -251,7 +332,24 @@
       }
     }
 
-    function readyScreen(message) {
+    function queueNoteHtml(waiting, report) {
+      const lines = [];
+      if (report && report.synced) lines.push(`${report.synced} check-in${report.synced > 1 ? 's' : ''} confirmed by the centre.`);
+      if (report && report.duplicates) lines.push(`${report.duplicates} was already recorded, so it was not counted twice.`);
+      if (report && report.refused && report.refused.length) lines.push(...report.refused);
+      const heading = waiting.length
+        ? `${waiting.length} check-in${waiting.length > 1 ? 's' : ''} saved on this phone, not sent yet`
+        : '';
+      if (!heading && !lines.length) return '';
+      return `<div class="queue-note">
+        ${heading ? `<strong>${esc(heading)}</strong>Nothing is recorded at the centre until the phone reaches it.` : ''}
+        ${lines.map((line) => `<div>${esc(line)}</div>`).join('')}
+        ${waiting.length ? '<button class="linkish" id="send-now">Send now</button>' : ''}
+      </div>`;
+    }
+
+    function readyScreen(message, report) {
+      const waiting = readQueue();
       card.innerHTML = `
         ${classHeader()}
         <div class="who-line">
@@ -263,10 +361,20 @@
         </div>
         <button class="btn" id="checkin">Check in to this class</button>
         <div class="form-error ${message ? 'show' : ''}" id="error">${esc(message || '')}</div>
+        ${queueNoteHtml(waiting, report)}
         <div class="note" style="font-size:12.5px;color:var(--muted);margin-top:14px">
           Your attendance is recorded against your own account, so nobody can check in for you.
         </div>`;
       document.getElementById('checkin').addEventListener('click', checkIn);
+      const sendNow = document.getElementById('send-now');
+      if (sendNow) {
+        sendNow.addEventListener('click', async () => {
+          sendNow.disabled = true;
+          sendNow.textContent = 'Sending…';
+          const result = await syncQueue();
+          readyScreen('', result);
+        });
+      }
       document.getElementById('switch').addEventListener('click', () => {
         remember(null);
         student = null;
@@ -352,7 +460,20 @@
           errorScreen('Not recorded', data.error || 'The check-in was refused.');
         }
       } catch {
-        errorScreen('Cannot reach the centre', 'The check-in server did not answer.', 'Check that you are on the centre Wi-Fi.');
+        // The server did not answer: keep the check-in on the phone, with the
+        // time it was made, and say plainly that it is not recorded yet.
+        const entry = { localId: newLocalId(), token, checkedInAt: new Date().toISOString(), courseName: session && session.course ? session.course.name : '' };
+        const waiting = enqueue(entry);
+        card.innerHTML = `
+          <div class="result warn">
+            <div class="icon">!</div>
+            <h2>Saved on this phone</h2>
+            <p>${esc(entry.courseName || 'This class')} &middot; ${timeOf(entry.checkedInAt)}</p>
+            <p>${waiting} check-in${waiting > 1 ? 's are' : ' is'} waiting to be sent.</p>
+            <div class="note">It is not recorded at the centre yet. It will be sent when the phone has a connection, and only then will it count.</div>
+            <button class="btn ghost" id="done">Done</button>
+          </div>`;
+        document.getElementById('done').addEventListener('click', () => readyScreen());
       }
     }
 
@@ -368,6 +489,16 @@
         </div>`;
       document.getElementById('done').addEventListener('click', readyScreen);
     }
+
+    // Registering the worker is what lets the page itself open with no signal
+    // (it needs localhost or HTTPS; over plain HTTP the browser refuses one).
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => { /* the queue still works without it */ });
+    }
+
+    window.addEventListener('online', () => {
+      syncQueue().then((report) => { if (report) readyScreen('', report); });
+    });
 
     load();
   </script>
