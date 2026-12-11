@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 51 requirements and a route table', meta.requirements.length === 51 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 53 requirements and a route table', meta.requirements.length === 53 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -731,6 +731,63 @@ async function call(path, { method = 'GET', token, body } = {}) {
     JSON.stringify(teaWeek.json && teaWeek.json.days.map((d) => d.items.map((i) => i.courseId))));
   const stuWeek = await call('/api/schedule/weekly', { token: stu.token });
   check('a student cannot open the staff week -> 403', stuWeek.status === 403, String(stuWeek.status));
+
+  console.log('\nChanging a session');
+  const editSession = await call('/api/sessions', { method: 'POST', token: sec.token, body: { courseId: 'CRS-0001', date: '2026-12-11', startTime: '10:00', durationMinutes: 120, room: 'Hall A', topic: 'Revision' } });
+  check('the secretary opens a session to change -> 201', editSession.status === 201, JSON.stringify(editSession.json));
+  const editId = editSession.json.session.id;
+  const moved = await call(`/api/sessions/${editId}`, { method: 'PUT', token: sec.token, body: { startTime: '11:30', durationMinutes: 90, room: 'Hall B', topic: 'Revision and past papers' } });
+  check('the time, the length, the room and the topic are changed -> 200',
+    moved.status === 200 && moved.json.session.startTime === '11:30' && moved.json.session.room === 'Hall B' && moved.json.session.durationMinutes === 90,
+    JSON.stringify(moved.json && moved.json.session));
+  const oddTime = await call(`/api/sessions/${editId}`, { method: 'PUT', token: sec.token, body: { startTime: '9:5' } });
+  check('a malformed time -> 400', oddTime.status === 400, String(oddTime.status));
+  const emptySessionEdit = await call(`/api/sessions/${editId}`, { method: 'PUT', token: sec.token, body: {} });
+  check('a session edit with nothing to change -> 400', emptySessionEdit.status === 400, String(emptySessionEdit.status));
+  const otherTeacherSession = await call('/api/sessions/SES-0002', { method: 'PUT', token: tea.token, body: { room: 'Hall Z' } });
+  check("a teacher changing another teacher's session -> 403", otherTeacherSession.status === 403, String(otherTeacherSession.status));
+  const moveWithAttendance = await call('/api/sessions/SES-0001', { method: 'PUT', token: sec.token, body: { courseId: 'CRS-0002' } });
+  check('a session with check-ins cannot move to another course -> 409', moveWithAttendance.status === 409, String(moveWithAttendance.status));
+
+  const issued = await call(`/api/sessions/${editId}/qr`, { method: 'POST', token: sec.token });
+  check('the secretary issues the QR for it -> 200', issued.status === 200 && !!issued.json.token, JSON.stringify(issued.json && issued.json.token));
+  const closedByEdit = await call(`/api/sessions/${editId}`, { method: 'PUT', token: sec.token, body: { status: 'closed' } });
+  check('closing it through the edit -> 200 closed', closedByEdit.status === 200 && closedByEdit.json.session.status === 'closed', JSON.stringify(closedByEdit.json && closedByEdit.json.session.status));
+  const checkinAfterClose = await call('/api/attendance/checkin', { method: 'POST', token: stu.token, body: { token: issued.json.token } });
+  check('its QR stops working at once -> 410', checkinAfterClose.status === 410, String(checkinAfterClose.status));
+
+  console.log('\nA check-in saved with no connection');
+  const syncSession = await call('/api/sessions', { method: 'POST', token: sec.token, body: { courseId: 'CRS-0001', date: '2026-12-11', startTime: '10:00', durationMinutes: 120, room: 'Hall A', topic: 'Offline test' } });
+  const syncId = syncSession.json.session.id;
+  const syncQr = await call(`/api/sessions/${syncId}/qr`, { method: 'POST', token: sec.token });
+  const syncToken = syncQr.json.token;
+  const stamp = '2026-12-11T10:00:30';
+  const firstSync = await call('/api/attendance/sync', { method: 'POST', token: stu.token, body: { items: [{ localId: 'q-smoke-1', token: syncToken, checkedInAt: stamp }] } });
+  check('the queued check-in is accepted -> 200 synced',
+    firstSync.status === 200 && firstSync.json.synced === 1 && firstSync.json.results[0].status === 'synced',
+    JSON.stringify(firstSync.json));
+  const againSync = await call('/api/attendance/sync', { method: 'POST', token: stu.token, body: { items: [{ localId: 'q-smoke-1', token: syncToken, checkedInAt: stamp }] } });
+  check('sending the same one again -> duplicate, not a second record',
+    againSync.status === 200 && againSync.json.synced === 0 && againSync.json.duplicates === 1,
+    JSON.stringify(againSync.json));
+  const otherRef = await call('/api/attendance/sync', { method: 'POST', token: stu.token, body: { items: [{ localId: 'q-smoke-2', token: syncToken, checkedInAt: stamp }] } });
+  check('the same class under a new id -> duplicate, because the student is already in it',
+    otherRef.status === 200 && otherRef.json.duplicates === 1 && otherRef.json.synced === 0, JSON.stringify(otherRef.json));
+  const syncAttendance = (await call(`/api/sessions/${syncId}/attendance`, { token: sec.token })).json.attendance;
+  check('exactly one record for that student and that session',
+    syncAttendance.filter((row) => row.studentId === 'STU-0001').length === 1, JSON.stringify(syncAttendance.map((row) => row.studentId)));
+  check('the record says it was sent later', syncAttendance.some((row) => row.studentId === 'STU-0001' && row.method === 'qr-offline'), JSON.stringify(syncAttendance.map((row) => row.method)));
+  const outsideWindow = await call('/api/attendance/sync', { method: 'POST', token: stu6.token, body: { items: [{ localId: 'q-smoke-3', token: syncToken, checkedInAt: '2026-12-11T23:30:00' }] } });
+  check('a saved time outside the class -> rejected', outsideWindow.status === 200 && outsideWindow.json.rejected === 1, JSON.stringify(outsideWindow.json));
+  const unknownCode = await call('/api/attendance/sync', { method: 'POST', token: stu.token, body: { items: [{ localId: 'q-smoke-4', token: 'nope-not-a-code', checkedInAt: stamp }] } });
+  check('a code the centre does not know -> rejected', unknownCode.status === 200 && unknownCode.json.rejected === 1, JSON.stringify(unknownCode.json));
+  const stu9 = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: 's1009@student.center.test', password: 'student123' } })).json;
+  const notEnrolledSync = await call('/api/attendance/sync', { method: 'POST', token: stu9.token, body: { items: [{ localId: 'q-smoke-5', token: syncToken, checkedInAt: stamp }] } });
+  check('a student outside the course -> rejected', notEnrolledSync.status === 200 && notEnrolledSync.json.rejected === 1, JSON.stringify(notEnrolledSync.json));
+  const emptySync = await call('/api/attendance/sync', { method: 'POST', token: stu.token, body: { items: [] } });
+  check('an empty queue -> 400', emptySync.status === 400, String(emptySync.status));
+  const teacherSync = await call('/api/attendance/sync', { method: 'POST', token: tea.token, body: { items: [{ localId: 'q-smoke-6', token: syncToken, checkedInAt: stamp }] } });
+  check('a teacher cannot use the phone sync -> 403', teacherSync.status === 403, String(teacherSync.status));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
