@@ -14,12 +14,22 @@
       --accent: #4f46e5;
       --green: #15803d;
       --red: #b91c1c;
+      /* Surfaces, so the dark theme below is one list of values. */
+      --bg: #f5f7fb;
+      --card: #ffffff;
+      --field: #ffffff;
+      --tile-hover: #f7f8ff;
+      --green-soft: #dcfce7;
+      --amber-soft: #fef3c7;
+      --amber: #b45309;
+      --red-soft: #fee2e2;
+      color-scheme: light dark;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     body {
       margin: 0;
       min-height: 100vh;
-      background: #f5f7fb;
+      background: var(--bg);
       font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
       color: var(--body);
       padding: 22px 16px 40px;
@@ -42,27 +52,28 @@
     .top h1 { font-size: 19px; margin: 0 0 4px; color: #fff; font-weight: 600; }
     .top p { margin: 0; font-size: 13px; color: #9fb0c9; }
     .card {
-      background: #fff; border-radius: 18px; padding: 20px;
+      background: var(--card); border-radius: 18px; padding: 20px;
       box-shadow: 0 20px 50px -28px rgba(15, 23, 42, 0.6);
       border: 1px solid var(--line);
     }
     .session-line { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 4px; }
     .session-line h2 { font-size: 16px; margin: 0; color: var(--ink); }
     .session-meta { font-size: 12.5px; color: var(--muted); margin: 0 0 18px; }
-    .badge { font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: #dcfce7; color: var(--green); }
+    .badge { font-size: 11.5px; font-weight: 600; padding: 3px 9px; border-radius: 999px; background: var(--green-soft); color: var(--green); }
     .search {
       width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px;
       font-size: 15px; outline: none; margin-bottom: 14px;
+      background: var(--field); color: var(--ink);
     }
     .search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79,70,229,.13); }
     .student-list { display: grid; gap: 8px; max-height: 46vh; overflow: auto; }
     .student {
       display: flex; align-items: center; justify-content: space-between; gap: 10px;
       padding: 13px 14px; border: 1px solid var(--line); border-radius: 13px;
-      background: #fff; cursor: pointer; font-size: 15px; color: var(--ink); text-align: left;
+      background: var(--card); cursor: pointer; font-size: 15px; color: var(--ink); text-align: left;
       transition: border-color .12s, background .12s;
     }
-    .student:hover, .student:active { border-color: var(--accent); background: #f7f8ff; }
+    .student:hover, .student:active { border-color: var(--accent); background: var(--tile-hover); }
     .student .who { display: flex; flex-direction: column; }
     .student .code { font-size: 11.5px; color: var(--muted); font-family: Consolas, monospace; }
     .student .go { color: var(--accent); font-size: 12.5px; font-weight: 600; }
@@ -73,9 +84,9 @@
       width: 66px; height: 66px; border-radius: 50%; margin: 4px auto 16px;
       display: grid; place-items: center; font-size: 30px;
     }
-    .result.ok .icon { background: #dcfce7; color: var(--green); }
-    .result.warn .icon { background: #fef3c7; color: #b45309; }
-    .result.err .icon { background: #fee2e2; color: var(--red); }
+    .result.ok .icon { background: var(--green-soft); color: var(--green); }
+    .result.warn .icon { background: var(--amber-soft); color: var(--amber); }
+    .result.err .icon { background: var(--red-soft); color: var(--red); }
     .result h2 { font-size: 19px; margin: 0 0 8px; color: var(--ink); }
     .result p { font-size: 14px; margin: 0 0 6px; color: var(--body); }
     .result .note { font-size: 12.5px; color: var(--muted); margin-top: 12px; }
@@ -84,9 +95,34 @@
       background: var(--accent); color: #fff; font-size: 15px; font-weight: 600; cursor: pointer;
       margin-top: 18px;
     }
-    .btn.ghost { background: #fff; color: var(--ink); border: 1px solid var(--line); }
+    .btn.ghost { background: var(--card); color: var(--ink); border: 1px solid var(--line); }
     .loading { text-align: center; color: var(--muted); padding: 30px 0; font-size: 14px; }
     .foot { text-align: center; color: var(--muted); font-size: 11.5px; margin-top: 18px; }
+
+    /* Dark theme: the same screen, with the surfaces and text colours swapped
+       so a phone in dark mode does not get a white sheet in a dark room. */
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #e9eefb;
+        --body: #c2ccdc;
+        --muted: #93a3ba;
+        --line: #26354d;
+        --accent: #a5b4fc;
+        --green: #4ade80;
+        --red: #fca5a5;
+        --bg: #0b1220;
+        --card: #131e31;
+        --field: #0f1a2c;
+        --tile-hover: #1c2b46;
+        --green-soft: rgba(34, 197, 94, 0.18);
+        --amber-soft: rgba(245, 158, 11, 0.18);
+        --amber: #fbbf24;
+        --red-soft: rgba(239, 68, 68, 0.18);
+      }
+      body::before { background: linear-gradient(180deg, #060c17 0%, #101a2c 100%); }
+      .btn { color: #0b1220; }
+      .card { box-shadow: 0 20px 50px -28px rgba(0, 0, 0, 0.85); }
+    }
   </style>
 </head>
 <body>
