@@ -113,8 +113,9 @@ function sendEmpty(res, status) {
 // Enrolments: one row per student per course
 // A student can be in more than one course. The row starts as 'pending' when
 // the student asks for a course from their Courses tab, and becomes 'active'
-// when the manager approves the payment for that course. students.courseId is
-// kept as the first course, so a database written before enrolments existed
+// when the secretary accepts it: she is the one who knows how many students are
+// in the room. The manager approves the money, never the seat. students.courseId
+// is kept as the first course, so a database written before enrolments existed
 // still reads correctly.
 // ---------------------------------------------------------------------------
 function enrollmentsOf(studentId, status) {
@@ -308,7 +309,8 @@ function dashboard(user) {
       (!teacherCourses || teacherCourses.includes(p.courseId)))
     .reduce((sum, p) => sum + p.amountEGP, 0);
   const outstanding = positions.reduce((sum, s) => sum + s.outstandingEGP, 0);
-  const pendingApprovals = store.where('payments', (p) => p.status === 'pending').length;
+  const pendingApprovals = store.where('payments', (p) => p.status === 'pending' &&
+    (!teacherCourses || teacherCourses.includes(p.courseId))).length;
   const pendingEnrolments = store.where('enrollments', (e) => e.status === 'pending').length;
 
   // Money split: the centre keeps a percentage of every lesson, the teacher the
@@ -332,12 +334,18 @@ function dashboard(user) {
 
   const byCourse = store.all('courses')
     .filter((c) => !teacherCourses || teacherCourses.includes(c.id))
-    .map((c) => ({
-      courseId: c.id,
-      name: c.name,
-      students: enrolledStudents(c.id).length,
-      feeEGP: c.feeEGP,
-    }));
+    .map((c) => {
+      const seats = courseSeatInfo(c.id);
+      return {
+        courseId: c.id,
+        name: c.name,
+        students: seats.enrolled,
+        feeEGP: c.feeEGP,
+        room: seats.room,
+        capacity: seats.capacity,
+        seatsLeft: seats.seatsLeft,
+      };
+    });
 
   const recent = store.all('audit')
     .filter((entry) => !String(entry.action).startsWith('auth.'))
@@ -352,25 +360,36 @@ function dashboard(user) {
       at: entry.at,
     }));
 
+  const cards = {
+    students: students.length,
+    sessionsToday: todaySessions.length,
+    presentToday,
+    expectedToday,
+    attendanceRateToday: expectedToday ? Math.round((presentToday / expectedToday) * 100) : 0,
+    collectedEGP: collected,
+    centerShareEGP,
+    teacherShareEGP: collected - centerShareEGP,
+    teacherPaidEGP,
+    outstandingEGP: outstanding,
+    pendingApprovals,
+    pendingEnrolments,
+    unpaidStudents: positions.filter((p) => p.status !== 'paid').length,
+  };
+  // A teacher's dashboard is their classes and their own account with the
+  // centre. What the students still owe, and the approvals waiting at the desk,
+  // are not theirs to see, so those numbers never leave the server for a teacher.
+  if (user.role === 'teacher') {
+    delete cards.outstandingEGP;
+    delete cards.unpaidStudents;
+    delete cards.pendingApprovals;
+    delete cards.pendingEnrolments;
+  }
+
   return {
     role: user.role,
     generatedAt: nowIso(),
     month,
-    cards: {
-      students: students.length,
-      sessionsToday: todaySessions.length,
-      presentToday,
-      expectedToday,
-      attendanceRateToday: expectedToday ? Math.round((presentToday / expectedToday) * 100) : 0,
-      collectedEGP: collected,
-      centerShareEGP,
-      teacherShareEGP: collected - centerShareEGP,
-      teacherPaidEGP,
-      outstandingEGP: outstanding,
-      pendingApprovals,
-      pendingEnrolments,
-      unpaidStudents: positions.filter((p) => p.status !== 'paid').length,
-    },
+    cards,
     trend,
     byCourse,
     recent,
@@ -441,12 +460,35 @@ route('GET', '/api/students', {
   roles: ['manager', 'secretary', 'teacher'],
   summary: 'List students with course and fee position',
   screen: 'Students',
-  requirements: ['R6', 'R15'],
+  requirements: ['R6', 'R15', 'R34'],
   codes: '200 OK, 401 Unauthorized, 403 Forbidden',
-}, async () => ({
-  status: 200,
-  body: { students: store.where('students', (s) => s.active).map((s) => studentView(s)) },
-}));
+}, async (ctx) => {
+  const isTeacher = ctx.user.role === 'teacher';
+  const myCourses = isTeacher
+    ? store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id)
+    : null;
+  const students = store.where('students', (s) => s.active &&
+    (!myCourses || activeCourseIds(s).some((id) => myCourses.includes(id))))
+    .map((s) => {
+      const view = studentView(s);
+      if (!isTeacher) return view;
+      // A teacher needs the names on their class list, nothing else: no parent
+      // numbers and no fee position, because the money is between the student,
+      // the desk and the centre.
+      return {
+        ...view,
+        parentName: '',
+        parentPhone: '',
+        parentEmail: '',
+        feeEGP: null,
+        paidEGP: null,
+        pendingEGP: null,
+        outstandingEGP: null,
+        status: null,
+      };
+    });
+  return { status: 200, body: { students } };
+});
 
 route('POST', '/api/students', {
   roles: ['manager', 'secretary'],
@@ -521,6 +563,7 @@ route('DELETE', '/api/students/:id', {
   if (!student) fail(404, 'Student not found.');
   for (const row of store.where('attendance', (a) => a.studentId === student.id)) store.remove('attendance', row.id);
   for (const row of store.where('payments', (p) => p.studentId === student.id)) store.remove('payments', row.id);
+  for (const row of store.where('enrollments', (e) => e.studentId === student.id)) store.remove('enrollments', row.id);
   store.remove('students', student.id);
   audit(ctx.user.id, 'student.removed', 'students', student.id, `${student.name} removed with their records`);
   return { status: 204 };
@@ -530,20 +573,34 @@ route('DELETE', '/api/students/:id', {
 
 route('GET', '/api/courses', {
   roles: ['manager', 'secretary', 'teacher'],
-  summary: 'List courses with teacher, room, fee and enrolment',
+  summary: 'List courses with teacher, room, fee and seats',
   screen: 'Dashboard',
-  requirements: ['R7'],
+  requirements: ['R7', 'R36'],
   codes: '200 OK, 401 Unauthorized',
-}, async () => ({
-  status: 200,
-  body: {
-    courses: store.all('courses').map((c) => ({
-      ...c,
-      teacherName: userName(c.teacherId),
-      students: store.where('students', (s) => s.courseId === c.id && s.active).length,
-    })),
-  },
-}));
+}, async (ctx) => {
+  // A teacher sees the courses they teach; the desk and the manager see the
+  // whole timetable.
+  const mine = ctx.user.role === 'teacher'
+    ? store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id)
+    : null;
+  return {
+    status: 200,
+    body: {
+      courses: store.all('courses')
+        .filter((c) => !mine || mine.includes(c.id))
+        .map((c) => {
+          const seats = courseSeatInfo(c.id);
+          return {
+            ...c,
+            teacherName: userName(c.teacherId),
+            students: seats.enrolled,
+            capacity: seats.capacity,
+            seatsLeft: seats.seatsLeft,
+          };
+        }),
+    },
+  };
+});
 
 // --- Sessions and QR attendance ------------------------------------------
 
@@ -555,8 +612,11 @@ route('GET', '/api/sessions', {
   codes: '200 OK, 401 Unauthorized',
 }, async (ctx) => {
   const date = ctx.query.get('date');
+  const mine = ctx.user.role === 'teacher'
+    ? store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id)
+    : null;
   const sessions = store.all('sessions')
-    .filter((s) => !date || s.date === date)
+    .filter((s) => (!date || s.date === date) && (!mine || mine.includes(s.courseId)))
     .slice()
     .sort((a, b) => `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`))
     .map(sessionView);
@@ -668,6 +728,10 @@ route('POST', '/api/sessions/:id/close', {
 }, async (ctx) => {
   const session = store.byId('sessions', ctx.params.id);
   if (!session) fail(404, 'Session not found.');
+  if (ctx.user.role === 'teacher') {
+    const course = store.byId('courses', session.courseId);
+    if (!course || course.teacherId !== ctx.user.id) fail(403, 'A teacher can only close their own sessions.');
+  }
   if (session.status === 'closed') fail(409, 'This session is already closed.');
   const updated = store.update('sessions', session.id, { status: 'closed', closedAt: nowIso() });
   audit(ctx.user.id, 'session.closed', 'sessions', session.id, `Session ${session.id} closed, QR code invalidated`);
@@ -683,6 +747,10 @@ route('GET', '/api/sessions/:id/attendance', {
 }, async (ctx) => {
   const session = store.byId('sessions', ctx.params.id);
   if (!session) fail(404, 'Session not found.');
+  if (ctx.user.role === 'teacher') {
+    const course = store.byId('courses', session.courseId);
+    if (!course || course.teacherId !== ctx.user.id) fail(403, 'A teacher can only see their own sessions.');
+  }
   return { status: 200, body: { session: sessionView(session), attendance: attendanceRows(session.id) } };
 });
 
@@ -785,20 +853,18 @@ route('POST', '/api/attendance/checkin', {
 // --- Payments -------------------------------------------------------------
 
 route('GET', '/api/payments', {
-  roles: ['manager', 'secretary', 'teacher'],
-  summary: 'Payment records this role is allowed to see, newest first',
+  // A teacher does not see the students' payments one by one. A teacher's money
+  // is their share of their own lessons and what they owe the centre, which is
+  // GET /api/payments/summary. The desk takes the money and the manager approves
+  // it, so the records belong to those two roles.
+  roles: ['manager', 'secretary'],
+  summary: 'Payment records the front desk and the manager can see, newest first',
   screen: 'Payments',
-  requirements: ['R14', 'R17', 'R33'],
-  codes: '200 OK, 401 Unauthorized',
+  requirements: ['R14', 'R17', 'R33', 'R34'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
 }, async (ctx) => {
   const month = ctx.query.get('month') || monthStr();
-  // A teacher sees the fees of their own courses only; the secretary and the
-  // manager see the whole centre.
-  const myCourses = ctx.user.role === 'teacher'
-    ? store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id)
-    : null;
-  const payments = store.where('payments', (p) => (!month || p.month === month) &&
-    (!myCourses || myCourses.includes(p.courseId)))
+  const payments = store.where('payments', (p) => (!month || p.month === month))
     .slice()
     .sort((a, b) => new Date(b.paidAt) - new Date(a.paidAt))
     .map((p) => {
@@ -885,36 +951,33 @@ route('POST', '/api/payments/:id/approve', {
   const payment = store.byId('payments', ctx.params.id);
   if (!payment) fail(404, 'Payment not found.');
   if (payment.status === 'approved') fail(409, 'This payment is already approved.');
+  const student = store.byId('students', payment.studentId);
+  // The seat is the secretary's decision, so approving the money never enrols
+  // anyone: it only marks the fee as approved. A fee for a course she refused
+  // cannot be approved, so money cannot quietly buy a seat behind her back.
+  const refused = store.find('enrollments', (e) => e.studentId === payment.studentId &&
+    e.courseId === payment.courseId && e.status === 'rejected');
+  const alreadyIn = student ? activeCourseIds(student).includes(payment.courseId) : false;
+  if (refused && !alreadyIn) {
+    fail(409, 'The secretary refused this course request, so this fee cannot be approved. Refund it, or move it to a course the student is in.');
+  }
   const updated = store.update('payments', payment.id, {
     status: 'approved',
     approvedBy: ctx.user.id,
     approvedAt: nowIso(),
   });
-  const student = store.byId('students', payment.studentId);
-  // A student who asked for a course becomes enrolled when the payment for that
-  // course is approved, so the request and the money cannot disagree.
-  for (const enrollment of store.where('enrollments', (e) => e.studentId === payment.studentId &&
-    e.courseId === payment.courseId && e.status === 'pending')) {
-    store.update('enrollments', enrollment.id, {
-      status: 'active',
-      activatedAt: nowIso(),
-      activatedBy: ctx.user.id,
-    });
-    const course = store.byId('courses', enrollment.courseId);
-    audit(ctx.user.id, 'enrollment.activated', 'enrollments', enrollment.id,
-      `${student ? student.name : payment.studentId} enrolled in ${course ? course.name : enrollment.courseId}`);
-  }
   audit(ctx.user.id, 'payment.approved', 'payments', payment.id,
     `${payment.amountEGP} EGP approved for ${student ? student.name : payment.studentId}`);
   return { status: 200, body: { payment: { id: updated.id, status: updated.status, approvedAt: updated.approvedAt } } };
 });
 
 route('GET', '/api/payments/status', {
-  roles: ['manager', 'secretary', 'teacher'],
+  // Who still owes money is the desk's list, not the teacher's.
+  roles: ['manager', 'secretary'],
   summary: 'Paid, partial or unpaid for every student this month',
   screen: 'Payments',
-  requirements: ['R15'],
-  codes: '200 OK, 401 Unauthorized',
+  requirements: ['R15', 'R34'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
 }, async (ctx) => {
   const month = ctx.query.get('month') || monthStr();
   const rows = store.where('students', (s) => s.active)
@@ -935,43 +998,111 @@ route('GET', '/api/payments/status', {
   };
 });
 
-// --- Course requests: a student asks, the manager activates --------------
+// --- Course requests: a student asks, the secretary decides --------------
+// The secretary is the one who knows how many students are in the room and
+// whether it can take one more, so accepting or refusing a request is her
+// decision. The manager approves the money, never the seat.
+
+function courseSeatInfo(courseId) {
+  const course = store.byId('courses', courseId);
+  const capacity = Number(course && course.capacity) || 0;
+  const enrolled = enrolledStudents(courseId).length;
+  return {
+    room: course ? course.room : '',
+    capacity,
+    enrolled,
+    seatsLeft: Math.max(0, capacity - enrolled),
+    full: capacity > 0 && enrolled >= capacity,
+  };
+}
 
 route('GET', '/api/enrollments', {
   roles: ['manager', 'secretary'],
-  summary: 'Course requests from students, waiting for a payment and the manager',
+  summary: 'Course requests from students, with the seats left in each course',
   screen: 'Payments',
-  requirements: ['R27', 'R32'],
+  requirements: ['R27', 'R32', 'R35', 'R36'],
   codes: '200 OK, 401 Unauthorized, 403 Forbidden',
 }, async (ctx) => {
   const status = ctx.query.get('status') || 'pending';
+  const month = monthStr();
   const enrollments = store.where('enrollments', (e) => !status || e.status === status)
     .slice()
     .sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt))
     .map((e) => {
       const student = store.byId('students', e.studentId);
       const course = store.byId('courses', e.courseId);
+      const seats = courseSeatInfo(e.courseId);
+      // Whether the fee for that course is already at the desk, so the secretary
+      // can see both halves of the request on one row.
+      const fee = store.find('payments', (p) => p.studentId === e.studentId &&
+        p.courseId === e.courseId && p.month === month);
       return {
         id: e.id,
         status: e.status,
         requestedAt: e.requestedAt,
         activatedAt: e.activatedAt || null,
+        decidedBy: e.decidedBy ? userName(e.decidedBy) : null,
         studentId: e.studentId,
         studentName: student ? student.name : '(removed)',
         studentCode: student ? student.code : '',
         courseId: e.courseId,
         courseName: course ? course.name : '(removed)',
         feeEGP: course ? course.feeEGP : 0,
+        room: seats.room,
+        capacity: seats.capacity,
+        enrolled: seats.enrolled,
+        seatsLeft: seats.seatsLeft,
+        full: seats.full,
+        feeRecorded: fee ? fee.status : null,
       };
     });
-  return { status: 200, body: { status, enrollments } };
+  return { status: 200, body: { status, month, enrollments } };
+});
+
+route('POST', '/api/enrollments/:id/approve', {
+  // Change requested after the first demo: the secretary accepts a student into
+  // a course, because she is the one who knows the number in the room and
+  // whether the hall can take one more. The manager gets 403 Forbidden.
+  roles: ['secretary'],
+  summary: 'Accept a course request and put the student in the course (secretary only)',
+  screen: 'Payments',
+  requirements: ['R27', 'R32', 'R35', 'R36'],
+  codes: '200 OK, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const enrollment = store.byId('enrollments', ctx.params.id);
+  if (!enrollment) fail(404, 'Enrolment not found.');
+  if (enrollment.status !== 'pending') fail(409, `This request is already ${enrollment.status}.`);
+  const course = store.byId('courses', enrollment.courseId);
+  const seats = courseSeatInfo(enrollment.courseId);
+  // The seat count is a guard, not a rule that replaces her judgement: the room
+  // may take one more than the number on file, so she can accept anyway.
+  const force = !!(ctx.body && ctx.body.force === true);
+  if (seats.full && !force) {
+    fail(409, `${seats.room || 'This course'} is full: ${seats.enrolled} of ${seats.capacity} seats taken. Accept anyway only if the room can take one more.`, { seats });
+  }
+  const updated = store.update('enrollments', enrollment.id, {
+    status: 'active',
+    activatedAt: nowIso(),
+    activatedBy: ctx.user.id,
+    decidedBy: ctx.user.id,
+  });
+  const student = store.byId('students', enrollment.studentId);
+  audit(ctx.user.id, 'enrollment.accepted', 'enrollments', enrollment.id,
+    `${student ? student.name : enrollment.studentId} accepted into ${course ? course.name : enrollment.courseId}${force && seats.full ? ' (over the seat count)' : ''}`);
+  return {
+    status: 200,
+    body: {
+      enrollment: { id: updated.id, status: updated.status, activatedAt: updated.activatedAt },
+      seats: courseSeatInfo(enrollment.courseId),
+    },
+  };
 });
 
 route('POST', '/api/enrollments/:id/reject', {
-  roles: ['manager'],
-  summary: 'Refuse a course request (manager only)',
+  roles: ['secretary'],
+  summary: 'Refuse a course request (secretary only)',
   screen: 'Payments',
-  requirements: ['R32'],
+  requirements: ['R32', 'R35'],
   codes: '200 OK, 403 Forbidden, 404 Not Found, 409 Conflict',
 }, async (ctx) => {
   const enrollment = store.byId('enrollments', ctx.params.id);
@@ -981,6 +1112,7 @@ route('POST', '/api/enrollments/:id/reject', {
     status: 'rejected',
     rejectedAt: nowIso(),
     rejectedBy: ctx.user.id,
+    decidedBy: ctx.user.id,
   });
   audit(ctx.user.id, 'enrollment.rejected', 'enrollments', enrollment.id, 'Course request refused');
   return { status: 200, body: { enrollment: { id: updated.id, status: updated.status } } };
@@ -992,7 +1124,7 @@ route('GET', '/api/payments/summary', {
   roles: ['manager', 'secretary', 'teacher'],
   summary: 'The money this role is allowed to see, for one month',
   screen: 'Payments',
-  requirements: ['R33', 'R15'],
+  requirements: ['R33', 'R34', 'R15'],
   codes: '200 OK, 401 Unauthorized, 403 Forbidden',
 }, async (ctx) => {
   const month = ctx.query.get('month') || monthStr();
@@ -1034,25 +1166,31 @@ route('GET', '/api/payments/summary', {
     .map((s) => studentView(s, month))
     .reduce((sum, s) => sum + s.outstandingEGP, 0);
 
-  return {
-    status: 200,
-    body: {
-      month,
-      role: ctx.user.role,
-      scope: isTeacher ? 'my-courses' : 'whole-centre',
-      collectedEGP,
-      pendingEGP: total(pending),
-      approvedCount: approved.length,
-      pendingCount: pending.length,
-      centerShareEGP,
-      teacherShareEGP: collectedEGP - centerShareEGP,
-      paidToCenterEGP,
-      centerDueEGP: Math.max(0, centerShareEGP - paidToCenterEGP),
-      outstandingEGP,
-      pendingEnrolments: isTeacher ? 0 : store.where('enrollments', (e) => e.status === 'pending').length,
-      byCourse,
-    },
+  const body = {
+    month,
+    role: ctx.user.role,
+    scope: isTeacher ? 'my-courses' : 'whole-centre',
+    collectedEGP,
+    pendingEGP: total(pending),
+    approvedCount: approved.length,
+    pendingCount: pending.length,
+    centerShareEGP,
+    teacherShareEGP: collectedEGP - centerShareEGP,
+    paidToCenterEGP,
+    centerDueEGP: Math.max(0, centerShareEGP - paidToCenterEGP),
+    outstandingEGP,
+    pendingEnrolments: isTeacher ? 0 : store.where('enrollments', (e) => e.status === 'pending').length,
+    byCourse,
   };
+  // The teacher's account is with the centre, not with the students. What the
+  // students still owe is the desk's business, so those numbers do not leave the
+  // server for a teacher at all.
+  if (isTeacher) {
+    delete body.outstandingEGP;
+    delete body.pendingEGP;
+    delete body.pendingCount;
+  }
+  return { status: 200, body };
 });
 
 route('GET', '/api/center-payments', {
@@ -1398,6 +1536,8 @@ route('GET', '/api/student/courses', {
       feeEGP: c.feeEGP,
       teacherName: userName(c.teacherId),
       students: enrolledStudents(c.id).length,
+      capacity: Number(c.capacity) || 0,
+      seatsLeft: Math.max(0, (Number(c.capacity) || 0) - enrolledStudents(c.id).length),
       enrolled: enrolledIds.includes(c.id),
       requested: requestedIds.includes(c.id),
     }));
@@ -1405,7 +1545,7 @@ route('GET', '/api/student/courses', {
 });
 
 // A student asks for a course. The enrolment stays pending until the secretary
-// records the fee and the manager approves it.
+// accepts it, which is the point where she checks the seats in the room.
 route('POST', '/api/student/enrollments', {
   roles: ['student'],
   summary: 'Ask for a course the student is not in yet',
@@ -1419,7 +1559,7 @@ route('POST', '/api/student/enrollments', {
   if (isEnrolled(student, course.id)) fail(409, 'You are already enrolled in this course.');
   const waiting = store.find('enrollments', (e) => e.studentId === student.id &&
     e.courseId === course.id && e.status === 'pending');
-  if (waiting) fail(409, 'You already asked for this course. It is waiting for the manager.');
+  if (waiting) fail(409, 'You already asked for this course. It is waiting for the secretary.');
 
   const enrollment = store.insert('enrollments', {
     id: store.nextId('enrollments', 'ENR'),
@@ -1435,7 +1575,7 @@ route('POST', '/api/student/enrollments', {
     status: 201,
     body: {
       enrollment: { ...enrollment, courseName: course.name, feeEGP: course.feeEGP },
-      message: 'Request sent. Pay the fee at the desk and the manager will activate the course.',
+      message: 'Request sent. The secretary checks the seats and accepts you; pay the fee at the desk.',
     },
   };
 });
@@ -1634,4 +1774,5 @@ server.listen(PORT, () => {
   console.log('  Press Ctrl+C to stop.');
   console.log('');
 });
+
 
