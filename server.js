@@ -569,8 +569,20 @@ route('POST', '/api/students', {
     enrolledAt: nowIso(),
     active: true,
   });
+  // A student the desk registers has to be able to sign in: the dashboard, the
+  // Courses tab and the check-in page all need their own account. The password
+  // is generated once and shown to the secretary to hand over.
+  const login = createStudentLogin(student, generatePassword());
   audit(ctx.user.id, 'student.created', 'students', student.id, `${student.name} registered in ${course.name}`);
-  return { status: 201, body: { student: studentView(student) } };
+  return {
+    status: 201,
+    body: {
+      student: studentView(student),
+      login: login.password
+        ? { email: login.user.email, password: login.password }
+        : { email: login.user.email, password: null, note: 'This student already had a login; its password was not changed.' },
+    },
+  };
 });
 
 route('PUT', '/api/students/:id', {
@@ -610,8 +622,221 @@ route('DELETE', '/api/students/:id', {
   for (const row of store.where('attendance', (a) => a.studentId === student.id)) store.remove('attendance', row.id);
   for (const row of store.where('payments', (p) => p.studentId === student.id)) store.remove('payments', row.id);
   for (const row of store.where('enrollments', (e) => e.studentId === student.id)) store.remove('enrollments', row.id);
+  for (const account of store.where('users', (u) => u.studentId === student.id)) {
+    for (const session of store.where('userSessions', (row) => row.userId === account.id)) store.remove('userSessions', session.id);
+    store.remove('users', account.id);
+  }
   store.remove('students', student.id);
-  audit(ctx.user.id, 'student.removed', 'students', student.id, `${student.name} removed with their records`);
+  audit(ctx.user.id, 'student.removed', 'students', student.id, `${student.name} removed with their records and login`);
+  return { status: 204 };
+});
+
+// --- User accounts: staff, roles and passwords (manager only) -------------
+// Every role has an account row. Before this existed, accounts came from the
+// seed file only: the centre could not hire a secretary, change a role, switch
+// an account off or reset a password, and a student registered at the desk got
+// no login at all.
+
+const ROLES = ['manager', 'secretary', 'teacher', 'student'];
+
+function userView(user) {
+  const student = user.studentId ? store.byId('students', user.studentId) : null;
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    active: user.active !== false,
+    createdAt: user.createdAt || null,
+    studentId: user.studentId || null,
+    studentCode: student ? student.code : null,
+    linkedStudent: student ? student.name : null,
+  };
+}
+
+// A password the secretary can read out once and the student can change later.
+// No 0/O/1/l, so it survives being read aloud at a busy desk.
+function generatePassword(length = 8) {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const bytes = require('crypto').randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) out += alphabet[bytes[i] % alphabet.length];
+  return out;
+}
+
+// The login a student gets: built from their code, the same shape the seed uses
+// (S-1015 -> s1015@student.center.test).
+function studentLoginEmail(code) {
+  return `${String(code).replace('-', '').toLowerCase()}@student.center.test`;
+}
+
+function createStudentLogin(student, password) {
+  const email = studentLoginEmail(student.code);
+  const existing = store.find('users', (u) => String(u.email).toLowerCase() === email);
+  if (existing) return { user: existing, password: null };
+  const user = store.insert('users', {
+    id: store.nextId('users', 'USR'),
+    name: student.name,
+    email,
+    role: 'student',
+    studentId: student.id,
+    passwordHash: auth.hashPassword(password),
+    active: true,
+    createdAt: nowIso(),
+  });
+  return { user, password };
+}
+
+function emailTaken(email, exceptId) {
+  const value = String(email).toLowerCase();
+  return store.all('users').some((u) => String(u.email).toLowerCase() === value && u.id !== exceptId);
+}
+
+route('GET', '/api/users', {
+  roles: ['manager'],
+  summary: 'Every account, with its role, its state and the student it belongs to',
+  screen: 'Staff & accounts',
+  requirements: ['R38', 'R39'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const role = ctx.query.get('role');
+  const users = store.all('users')
+    .filter((u) => !role || u.role === role)
+    .map(userView)
+    .sort((a, b) => a.role.localeCompare(b.role) || a.name.localeCompare(b.name));
+  const counts = {};
+  for (const r of ROLES) counts[r] = users.filter((u) => u.role === r).length;
+  return { status: 200, body: { users, counts, roles: ROLES } };
+});
+
+route('POST', '/api/users', {
+  roles: ['manager'],
+  summary: 'Create an account for any role, with a password set or generated',
+  screen: 'Staff & accounts',
+  requirements: ['R38', 'R39'],
+  codes: '201 Created, 400 Bad Request, 403 Forbidden, 409 Conflict',
+}, async (ctx) => {
+  const { name, email, role, password, studentId } = ctx.body;
+  const missing = ['name', 'email', 'role'].filter((field) => !String(ctx.body[field] || '').trim());
+  if (missing.length) fail(400, `Missing required field${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}.`, { fields: missing });
+  if (!ROLES.includes(String(role))) fail(400, `The role must be one of: ${ROLES.join(', ')}.`, { fields: ['role'] });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email))) fail(400, 'That is not a valid email address.', { fields: ['email'] });
+  if (emailTaken(email)) fail(409, 'Another account already uses that email address.', { fields: ['email'] });
+  let linkedStudentId = null;
+  if (role === 'student') {
+    const student = store.byId('students', String(studentId || ''));
+    if (!student) fail(400, 'A student account has to name the student record it belongs to.', { fields: ['studentId'] });
+    linkedStudentId = student.id;
+  }
+  const initialPassword = String(password || '').trim() || generatePassword();
+  if (initialPassword.length < 6) fail(400, 'The password must be at least 6 characters.', { fields: ['password'] });
+  const user = store.insert('users', {
+    id: store.nextId('users', 'USR'),
+    name: String(name).trim(),
+    email: String(email).trim(),
+    role: String(role),
+    studentId: linkedStudentId,
+    passwordHash: auth.hashPassword(initialPassword),
+    active: true,
+    createdAt: nowIso(),
+  });
+  audit(ctx.user.id, 'user.created', 'users', user.id, `${user.name} created as ${user.role}`);
+  return { status: 201, body: { user: userView(user), password: initialPassword } };
+});
+
+route('PUT', '/api/users/:id', {
+  roles: ['manager'],
+  summary: 'Change a name, an email, a role or the active flag',
+  screen: 'Staff & accounts',
+  requirements: ['R38', 'R39'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const user = store.byId('users', ctx.params.id);
+  if (!user) fail(404, 'Account not found.');
+  const patch = {};
+  if (ctx.body.name !== undefined) patch.name = String(ctx.body.name).trim();
+  if (ctx.body.email !== undefined) {
+    const email = String(ctx.body.email).trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(400, 'That is not a valid email address.', { fields: ['email'] });
+    if (emailTaken(email, user.id)) fail(409, 'Another account already uses that email address.', { fields: ['email'] });
+    patch.email = email;
+  }
+  if (ctx.body.role !== undefined) {
+    if (!ROLES.includes(String(ctx.body.role))) fail(400, `The role must be one of: ${ROLES.join(', ')}.`, { fields: ['role'] });
+    patch.role = String(ctx.body.role);
+    // A student account without a student record cannot open the student
+    // screens, so the link is required and dropped when the role changes.
+    if (patch.role === 'student') {
+      const student = store.byId('students', String(ctx.body.studentId || user.studentId || ''));
+      if (!student) fail(400, 'A student account has to name the student record it belongs to.', { fields: ['studentId'] });
+      patch.studentId = student.id;
+    } else {
+      patch.studentId = null;
+    }
+  }
+  if (ctx.body.active !== undefined) {
+    // The last manager cannot be switched off: nobody would be left to approve
+    // the money or to bring the accounts back.
+    if (user.role === 'manager' && ctx.body.active === false) {
+      const managers = store.where('users', (u) => u.role === 'manager' && u.active !== false);
+      if (managers.length <= 1) fail(409, 'This is the only active manager. Give another account the manager role first.');
+    }
+    patch.active = Boolean(ctx.body.active);
+    if (patch.active === false) {
+      for (const session of store.where('userSessions', (row) => row.userId === user.id && !row.revokedAt)) {
+        store.update('userSessions', session.id, { revokedAt: nowIso(), endedBy: ctx.user.id });
+      }
+    }
+  }
+  const updated = store.update('users', user.id, patch);
+  audit(ctx.user.id, 'user.updated', 'users', user.id,
+    `${updated.name} updated${patch.role ? ` to ${patch.role}` : ''}${patch.active === false ? ' (switched off)' : ''}`);
+  return { status: 200, body: { user: userView(updated) } };
+});
+
+route('POST', '/api/users/:id/password', {
+  roles: ['manager'],
+  summary: 'Set a new password for an account and hand it over once',
+  screen: 'Staff & accounts',
+  requirements: ['R39'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const user = store.byId('users', ctx.params.id);
+  if (!user) fail(404, 'Account not found.');
+  const given = String((ctx.body && ctx.body.password) || '').trim();
+  const password = given || generatePassword();
+  if (password.length < 6) fail(400, 'The password must be at least 6 characters.', { fields: ['password'] });
+  store.update('users', user.id, { passwordHash: auth.hashPassword(password), passwordChangedAt: nowIso() });
+  // Every open session of that account ends: a reset is also how a lost phone
+  // stops being signed in.
+  for (const session of store.where('userSessions', (row) => row.userId === user.id && !row.revokedAt)) {
+    store.update('userSessions', session.id, { revokedAt: nowIso(), endedBy: ctx.user.id });
+  }
+  audit(ctx.user.id, 'user.password', 'users', user.id, `Password reset for ${user.name}`);
+  return { status: 200, body: { user: userView(user), password } };
+});
+
+route('DELETE', '/api/users/:id', {
+  roles: ['manager'],
+  summary: 'Delete an account (a student account goes with its student)',
+  screen: 'Staff & accounts',
+  requirements: ['R38'],
+  codes: '204 No Content, 403 Forbidden, 404 Not Found, 409 Conflict',
+}, async (ctx) => {
+  const user = store.byId('users', ctx.params.id);
+  if (!user) fail(404, 'Account not found.');
+  if (user.id === ctx.user.id) fail(409, 'You cannot delete the account you are signed in with.');
+  if (user.role === 'manager') {
+    const managers = store.where('users', (u) => u.role === 'manager' && u.active !== false && u.id !== user.id);
+    if (!managers.length) fail(409, 'This is the last manager account. Give another account the manager role first.');
+  }
+  if (user.role === 'teacher') {
+    const course = store.find('courses', (c) => c.teacherId === user.id && c.active !== false);
+    if (course) fail(409, `${user.name} still teaches ${course.name}. Move the course to another teacher first.`);
+  }
+  for (const session of store.where('userSessions', (row) => row.userId === user.id)) store.remove('userSessions', session.id);
+  store.remove('users', user.id);
+  audit(ctx.user.id, 'user.deleted', 'users', user.id, `${user.name} (${user.role}) account deleted`);
   return { status: 204 };
 });
 
