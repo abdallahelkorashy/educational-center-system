@@ -1551,6 +1551,173 @@ route('POST', '/api/center-payments', {
   return { status: 201, body: { payment } };
 });
 
+// --- Reports --------------------------------------------------------------
+// One report, three audiences: the manager sees the whole centre, the
+// secretary the whole desk, the teacher only their own courses. A date range
+// decides which sessions and which payments count.
+
+function dateRangeOf(query) {
+  const today = todayStr();
+  const first = `${monthStr()}-01`;
+  const from = String(query.get('from') || first);
+  const to = String(query.get('to') || today);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+    fail(400, 'The date range has to be two dates in YYYY-MM-DD form.', { fields: ['from', 'to'] });
+  }
+  if (from > to) fail(400, 'The start of the range is after its end.', { fields: ['from', 'to'] });
+  return { from, to };
+}
+
+function reportScope(user) {
+  return user.role === 'teacher'
+    ? store.where('courses', (c) => c.teacherId === user.id).map((c) => c.id)
+    : null;
+}
+
+route('GET', '/api/reports', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'Attendance and money between two dates, per student and per course',
+  screen: 'Reports',
+  requirements: ['R42'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden',
+}, async (ctx) => {
+  const { from, to } = dateRangeOf(ctx.query);
+  const scope = reportScope(ctx.user);
+  const courseFilter = ctx.query.get('courseId');
+  const inScope = (courseId) => (!scope || scope.includes(courseId)) && (!courseFilter || courseId === courseFilter);
+
+  const sessions = store.where('sessions', (s) => s.date >= from && s.date <= to && inScope(s.courseId));
+  const sessionIds = new Set(sessions.map((s) => s.id));
+  const attendance = store.where('attendance', (a) => sessionIds.has(a.sessionId));
+  const payments = store.where('payments', (p) => p.status === 'approved' && inScope(p.courseId) &&
+    String(p.paidAt).slice(0, 10) >= from && String(p.paidAt).slice(0, 10) <= to);
+
+  const studentIds = new Set();
+  for (const session of sessions) for (const s of enrolledStudents(session.courseId)) studentIds.add(s.id);
+  for (const payment of payments) studentIds.add(payment.studentId);
+
+  const students = [...studentIds].map((id) => {
+    const student = store.byId('students', id);
+    const theirSessions = student ? sessions.filter((s) => activeCourseIds(student).includes(s.courseId)) : [];
+    const present = attendance.filter((a) => a.studentId === id && sessionIds.has(a.sessionId)).length;
+    const collected = payments.filter((p) => p.studentId === id).reduce((sum, p) => sum + p.amountEGP, 0);
+    return {
+      studentId: id,
+      code: student ? student.code : '',
+      name: student ? student.name : '(removed)',
+      grade: student ? student.grade : '',
+      sessions: theirSessions.length,
+      present,
+      absent: theirSessions.length - present,
+      rate: theirSessions.length ? Math.round((present / theirSessions.length) * 100) : 0,
+      collectedEGP: collected,
+      outstandingEGP: student ? feePosition(student).outstandingEGP : 0,
+    };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+
+  const expected = sessions.reduce((sum, s) => sum + enrolledStudents(s.courseId).length, 0);
+  const byCourse = store.all('courses').filter((c) => inScope(c.id)).map((course) => {
+    const mine = sessions.filter((s) => s.courseId === course.id);
+    const ids = new Set(mine.map((s) => s.id));
+    const present = attendance.filter((a) => ids.has(a.sessionId)).length;
+    const seats = mine.reduce((sum, s) => sum + enrolledStudents(s.courseId).length, 0);
+    return {
+      courseId: course.id,
+      name: course.name,
+      teacherName: userName(course.teacherId),
+      sessions: mine.length,
+      present,
+      expected: seats,
+      rate: seats ? Math.round((present / seats) * 100) : 0,
+      collectedEGP: payments.filter((p) => p.courseId === course.id).reduce((sum, p) => sum + p.amountEGP, 0),
+    };
+  });
+
+  return {
+    status: 200,
+    body: {
+      from,
+      to,
+      scope: ctx.user.role === 'teacher' ? 'my-courses' : 'whole-centre',
+      totals: {
+        sessions: sessions.length,
+        present: attendance.length,
+        expected,
+        rate: expected ? Math.round((attendance.length / expected) * 100) : 0,
+        collectedEGP: payments.reduce((sum, p) => sum + p.amountEGP, 0),
+        students: students.length,
+      },
+      students,
+      byCourse,
+    },
+  };
+});
+
+// The monthly sheet a parent gets: attendance session by session, the rate, the
+// payments and what is still due.
+route('GET', '/api/reports/parent/:studentId', {
+  roles: ['manager', 'secretary'],
+  summary: 'The monthly report for one student, ready to send to a parent',
+  screen: 'Reports',
+  requirements: ['R42', 'R43'],
+  codes: '200 OK, 400 Bad Request, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const student = store.byId('students', ctx.params.studentId);
+  if (!student) fail(404, 'Student not found.');
+  const month = ctx.query.get('month') || monthStr();
+  if (!/^\d{4}-\d{2}$/.test(month)) fail(400, 'The month has to be in YYYY-MM form.', { fields: ['month'] });
+  const rows = studentAttendanceRows(student).filter((row) => String(row.date).slice(0, 7) === month);
+  const present = rows.filter((row) => row.present).length;
+  const payments = studentPayments(student).filter((p) => p.month === month);
+  const fee = feePosition(student, month);
+  return {
+    status: 200,
+    body: {
+      month,
+      student: {
+        id: student.id,
+        code: student.code,
+        name: student.name,
+        grade: student.grade,
+        parentName: student.parentName,
+        parentPhone: student.parentPhone,
+        parentEmail: student.parentEmail,
+      },
+      courses: studentCourses(student).map((course) => course.name),
+      attendance: {
+        sessions: rows.length,
+        present,
+        absent: rows.length - present,
+        rate: rows.length ? Math.round((present / rows.length) * 100) : 0,
+        rows,
+      },
+      fee,
+      payments,
+      text: parentReportText(student, month, rows, present, payments, fee),
+    },
+  };
+});
+
+function parentReportText(student, month, rows, present, payments, fee) {
+  const absent = rows.length - present;
+  const rate = rows.length ? Math.round((present / rows.length) * 100) : 0;
+  const lines = [
+    `Educational Center System - monthly report for ${student.name} (${student.code})`,
+    `Month: ${month}`,
+    '',
+    `Sessions: ${rows.length}   Attended: ${present}   Absent: ${absent}   Attendance: ${rate}%`,
+  ];
+  if (absent) {
+    const missed = rows.filter((row) => !row.present).map((row) => `${row.date} ${row.startTime}`);
+    lines.push(`Missed: ${missed.join(', ')}`);
+  }
+  const paid = payments.filter((p) => p.status === 'approved').reduce((sum, p) => sum + p.amountEGP, 0);
+  const waiting = payments.filter((p) => p.status === 'pending').reduce((sum, p) => sum + p.amountEGP, 0);
+  lines.push('', `Fee: ${fee.feeEGP} EGP   Approved: ${paid} EGP   Waiting: ${waiting} EGP   Still due: ${fee.outstandingEGP} EGP`);
+  lines.push('', 'Please contact the front desk if anything here looks wrong.');
+  return lines.join('\n');
+}
+
 // --- Expenses and profit -------------------------------------------------
 // Requirement 6.5: profit is revenue minus rent, electricity, water,
 // maintenance and salaries. Until now the system had revenue only, and the
