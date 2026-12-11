@@ -171,7 +171,7 @@ public/
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
 test/
-  smoke.js             238 checks against a running server (see below)
+  smoke.js             258 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -206,6 +206,9 @@ GET    /api/payments/summary      the money this role may see, per course
 GET    /api/enrollments           course requests with the seats left in each course
 POST   /api/enrollments/:id/approve   accept a course request (secretary only)
 POST   /api/enrollments/:id/reject    refuse a course request (secretary only)
+GET    /api/courses/:id/students        the class list of one course, and who could still be added
+POST   /api/courses/:id/students        put a registered student into a course (its teacher, or the secretary)
+DELETE /api/courses/:id/students/:studentId   take a student out of a course (its teacher, or the secretary)
 GET    /api/center-payments       what teachers paid the centre (manager, or own rows)
 POST   /api/center-payments       record a teacher's payment to the centre (manager only)
 GET    /api/student/dashboard     everything on the student dashboard, one request
@@ -356,7 +359,8 @@ dashboard, the account and role rules (create, change a role, reset a password, 
 delete, and the student login created at registration), expenses and the profit line, and the
 metadata endpoints, the reports over a date range, the monthly parent report, and the notification
 preview, send and log, the attendance corrections, the student payment request, and the desk's
-payment edit with the three-step approval, and the course editor. 238 checks, all passing.
+payment edit with the three-step approval, the course editor, and the teacher's class list. 258 checks,
+all passing.
 
 ## 7. What this demo does not cover
 
@@ -376,6 +380,26 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 3 (part five): the teacher's class list
+
+The audit's eighth gap: a teacher could see a course but not touch the students in it, so every
+change to a class list went through the secretary.
+
+1. **`GET`, `POST` and `DELETE /api/courses/:id/students`.** The teacher of a course adds a
+   student who is already registered at the centre, and takes one out again. The secretary can do
+   it for any course. A teacher reaching another teacher's course gets `403`.
+2. **The class list is not the course request.** A student whose request is still waiting for the
+   secretary cannot be added from here (`409`, and the screen marks them "waiting for the
+   secretary"), so her decision keeps its place.
+3. **The seat count stays guarded.** A teacher adding over the count gets `409` with the seats;
+   accepting over the count is still the secretary's call, as it is when she accepts a request.
+4. **Names and codes only.** A teacher's class list never carries a parent number or a fee
+   position. Removing a student keeps the enrolment row as `removed`, so attendance history still
+   reads, and a student taken out of their last course does not fall back into it.
+5. **A Students button on each course** opens the list with a Remove on each row and a picker of
+   the students who could still be added.
+6. **Traceability**: R49. **The smoke test grew from 238 to 258 checks.**
 
 ### 11 December 2026, third round, stage 3 (part four): the course editor
 
