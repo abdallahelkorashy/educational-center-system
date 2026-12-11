@@ -170,8 +170,9 @@ public/
   app.js               screens, routing, calls to the API
   styles.css           the interface
   checkin.html         the page the QR code opens on a phone
+  sw.js                the service worker that caches that page for a phone with no signal
 test/
-  smoke.js             275 checks against a running server (see below)
+  smoke.js             294 checks against a running server (see below)
 data/                  created at first run: db.json, backups/, session.key
 ```
 
@@ -192,12 +193,14 @@ DELETE /api/students/:id          remove a student (manager only)
 GET    /api/courses               courses, fees, teachers
 GET    /api/sessions              class sessions
 POST   /api/sessions              open a session
+PUT    /api/sessions/:id          change it: date, time, length, room, topic, open or closed
 GET    /api/sessions/:id/qr       the QR code the session is showing
 POST   /api/sessions/:id/qr       issue a new QR code (secretary only)
 POST   /api/sessions/:id/close    close the session, kill the QR code
 GET    /api/sessions/:id/attendance   who is present
 GET    /api/public/session/:token     class list for the phone page (no login)
 POST   /api/attendance/checkin       one check-in from the QR token (no login)
+POST   /api/attendance/sync          the check-ins a phone saved with no connection
 GET    /api/payments              payment records (manager, secretary)
 POST   /api/payments              record a payment for a student and a course
 POST   /api/payments/:id/approve  approve the money (manager only)
@@ -362,7 +365,7 @@ delete, and the student login created at registration), expenses and the profit 
 metadata endpoints, the reports over a date range, the monthly parent report, and the notification
 preview, send and log, the attendance corrections, the student payment request, and the desk's
 payment edit with the three-step approval, the course editor, the teacher's class list, the per-student
-performance view and the weekly grid. 275 checks, all passing.
+performance view, the weekly grid, the session edit and the offline check-in. 294 checks, all passing.
 
 ## 7. What this demo does not cover
 
@@ -376,6 +379,11 @@ performance view and the weekly grid. 275 checks, all passing.
   slice has.
 - **Printable per-student reports.** The per-student view is on screen and the reports export to CSV; a
   printable single-student sheet is not built.
+- **A repeating session rule.** The weekly pattern lives on the course (its weekly slot), not on a
+  stored recurrence, so there is no "every Saturday for ten weeks" generator.
+- **A service worker over plain HTTP.** The phone page caches itself with a service worker, which a
+  browser only allows on localhost or HTTPS. On the centre's plain-HTTP Wi-Fi the page needs one
+  online load; the queue itself works either way.
 
 The Traceability page marks each of these as *Partial* or *Out of scope* rather than
 pretending otherwise.
@@ -383,6 +391,38 @@ pretending otherwise.
 ---
 
 ## 8. Change log
+
+### 11 December 2026, third round, stage 3 (part nine): a check-in with no connection
+
+The audit's tenth gap, the last one: attendance needed the server, so a room with no signal could
+not take it.
+
+1. **The phone keeps the check-in.** If the server cannot be reached, the check-in page saves the
+   class and the time on the phone and says **saved on this phone**, with the plain sentence that
+   nothing is recorded at the centre until it is sent.
+2. **`POST /api/attendance/sync`** takes what the phone saved. The timestamp is the one taken when
+   the student scanned, so a code that has since closed or expired still counts for the class it
+   was shown in; a stamp outside that class is refused.
+3. **Never twice.** Each saved item carries its own id, and a student and a session pair is unique,
+   so a resend answers *duplicate* with the record that already exists instead of writing another.
+   The record is marked **QR, sent later** so the desk can see how it arrived.
+4. **The page opens with no signal too**: a service worker caches the page and the class it was
+   opened for, so the screen still says which class this is.
+5. **Traceability**: R53. **The smoke test grew from 284 to 294 checks.**
+
+### 11 December 2026, third round, stage 3 (part eight): changing a session
+
+The other half of the audit's twelfth gap: a session could be opened and closed but never corrected.
+
+1. **`PUT /api/sessions/:id`**: date, start time, length, room, topic, and open or closed. A teacher
+   can change only their own sessions; the desk and the manager can change any.
+2. **Closing through the edit kills the QR code** at that moment, and reopening starts a fresh one.
+   A session that already has check-ins cannot move to another course (`409`), because those records
+   would point at a class the students are not in.
+3. **A Change session button** on the session panel opens the form.
+4. **Traceability**: R52. **The smoke test grew from 275 to 284 checks.**
+5. **Not built**: recurrence. The weekly pattern stays on the course's weekly slot rather than a
+   stored repeat rule.
 
 ### 11 December 2026, third round, stage 3 (part seven): the week as a grid
 
