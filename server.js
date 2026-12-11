@@ -1795,6 +1795,185 @@ route('DELETE', '/api/courses/:id/students/:studentId', {
   return { status: 200, body: { seats: courseSeatInfo(course.id), studentId: student.id } };
 });
 
+// --- Performance: attendance over time ------------------------------------
+// The centre keeps attendance, not marks. This is the attendance side of a
+// student's performance: the sessions their courses held, how many of them they
+// attended, per course and month by month, with the recent sessions listed.
+// Nothing here invents a grade, because there are no grades in this data.
+
+function percentOf(part, whole) {
+  return whole ? Math.round((part / whole) * 100) : null;
+}
+
+function performanceOf(student) {
+  const today = todayStr();
+  const rows = enrollmentsOf(student.id).filter((e) => ['active', 'removed'].includes(e.status));
+  const courseIds = [...new Set(rows.map((e) => e.courseId))];
+  if (!courseIds.length && student.courseId) courseIds.push(student.courseId);
+  const held = store
+    .where('sessions', (s) => courseIds.includes(s.courseId) && s.date <= today)
+    .slice()
+    .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`));
+  const attended = new Set(store.where('attendance', (a) => a.studentId === student.id).map((a) => a.sessionId));
+  const countIn = (list) => list.filter((s) => attended.has(s.id)).length;
+
+  const byCourse = courseIds.map((id) => {
+    const course = store.byId('courses', id);
+    const mine = held.filter((s) => s.courseId === id);
+    const present = countIn(mine);
+    return {
+      courseId: id,
+      name: course ? course.name : '(removed)',
+      teacherName: course ? userName(course.teacherId) : '',
+      sessions: mine.length,
+      attended: present,
+      missed: mine.length - present,
+      percent: percentOf(present, mine.length),
+    };
+  });
+
+  const months = [];
+  const now = new Date();
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    months.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
+  }
+  const monthly = months.map((month) => {
+    const mine = held.filter((s) => s.date.startsWith(month));
+    const present = countIn(mine);
+    return { month, sessions: mine.length, attended: present, percent: percentOf(present, mine.length) };
+  });
+
+  const recent = held.slice(-8).reverse().map((s) => {
+    const course = store.byId('courses', s.courseId);
+    return {
+      sessionId: s.id,
+      date: s.date,
+      startTime: s.startTime,
+      courseName: course ? course.name : '(removed)',
+      topic: s.topic || '',
+      attended: attended.has(s.id),
+    };
+  });
+
+  const present = countIn(held);
+  return {
+    student: { id: student.id, code: student.code, name: student.name, grade: student.grade },
+    overall: { sessions: held.length, attended: present, missed: held.length - present, percent: percentOf(present, held.length) },
+    byCourse,
+    monthly,
+    recent,
+    note: 'Attendance is the performance measure this system keeps. Marks and grades are not recorded here, so no exam score appears on this screen.',
+  };
+}
+
+route('GET', '/api/students/:id/performance', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'One student attendance over time, per course and month by month',
+  screen: 'Students',
+  requirements: ['R50'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden, 404 Not Found',
+}, async (ctx) => {
+  const student = store.byId('students', String(ctx.params.id || ''));
+  if (!student) fail(404, 'Student not found.');
+  if (ctx.user.role === 'teacher') {
+    // A teacher reads only a student who is, or was, in one of their courses.
+    const mine = store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id);
+    const shares = enrollmentsOf(student.id).some((e) => e.status !== 'rejected' && mine.includes(e.courseId));
+    if (!shares) fail(403, 'That student is not in one of your courses.');
+  }
+  return { status: 200, body: performanceOf(student) };
+});
+
+// --- The week at a glance -------------------------------------------------
+// The timetable used to be a list of sessions. This is the week as a grid: the
+// course slots that repeat every week, and the dated sessions on top of them.
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function parseWeeklySlot(text) {
+  const raw = String(text || '');
+  const time = raw.match(/(\d{1,2}):(\d{2})/);
+  const days = [];
+  raw.split(/[&,]/).forEach((part) => {
+    const token = part.trim().slice(0, 3).toLowerCase();
+    const index = WEEKDAYS.findIndex((day) => day.toLowerCase() === token);
+    if (index >= 0 && !days.includes(index)) days.push(index);
+  });
+  return { days, startTime: time ? `${pad(time[1])}:${time[2]}` : '' };
+}
+
+function weekStartOf(dateStr) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  // The centre week starts on Saturday.
+  d.setDate(d.getDate() - ((d.getDay() + 1) % 7));
+  return todayStr(d);
+}
+
+function endTimeOf(startTime, durationMinutes) {
+  const [h, m] = String(startTime || '00:00').split(':').map(Number);
+  const total = (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0) + Number(durationMinutes || 0);
+  return `${pad(Math.floor((total % 1440) / 60))}:${pad(total % 60)}`;
+}
+
+route('GET', '/api/schedule/weekly', {
+  roles: ['manager', 'secretary', 'teacher'],
+  summary: 'The week as a grid: every course slot and every session, day by day',
+  screen: 'Weekly schedule',
+  requirements: ['R51'],
+  codes: '200 OK, 401 Unauthorized, 403 Forbidden',
+}, async (ctx) => {
+  const start = weekStartOf(ctx.query.get('week') || todayStr());
+  const mine = ctx.user.role === 'teacher'
+    ? store.where('courses', (c) => c.teacherId === ctx.user.id).map((c) => c.id)
+    : null;
+  const courses = store.all('courses').filter((c) => c.active !== false && (!mine || mine.includes(c.id)));
+  const days = [];
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(`${start}T00:00:00`);
+    d.setDate(d.getDate() + i);
+    const date = todayStr(d);
+    const items = [];
+    courses.forEach((course) => {
+      const slot = parseWeeklySlot(course.schedule);
+      if (!slot.days.includes(d.getDay())) return;
+      const seats = courseSeatInfo(course.id);
+      items.push({
+        kind: 'course',
+        courseId: course.id,
+        name: course.name,
+        room: course.room,
+        teacherName: userName(course.teacherId),
+        startTime: slot.startTime,
+        endTime: '',
+        seats: { enrolled: seats.enrolled, capacity: seats.capacity },
+      });
+    });
+    store.where('sessions', (s) => s.date === date && (!mine || mine.includes(s.courseId))).forEach((session) => {
+      const course = store.byId('courses', session.courseId);
+      items.push({
+        kind: 'session',
+        sessionId: session.id,
+        courseId: session.courseId,
+        name: course ? course.name : '(removed)',
+        room: session.room || (course ? course.room : ''),
+        teacherName: course ? userName(course.teacherId) : '',
+        startTime: session.startTime,
+        endTime: endTimeOf(session.startTime, session.durationMinutes),
+        topic: session.topic || '',
+        status: session.status,
+        present: store.where('attendance', (a) => a.sessionId === session.id).length,
+      });
+    });
+    items.sort((a, b) => String(a.startTime || '99').localeCompare(String(b.startTime || '99')));
+    days.push({ date, weekday: WEEKDAYS[d.getDay()], isToday: date === todayStr(), items });
+  }
+  return {
+    status: 200,
+    body: { weekStart: start, weekEnd: days[6].date, today: todayStr(), scope: mine ? 'my-courses' : 'whole-centre', days },
+  };
+});
+
 // --- Money, split by role -------------------------------------------------
 
 route('GET', '/api/payments/summary', {
