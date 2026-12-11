@@ -22,6 +22,30 @@
   --blue: #1d4ed8;
   --radius: 14px;
   --shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 10px 30px -18px rgba(15, 23, 42, 0.35);
+  /* Surfaces. Every rule below reads these instead of a fixed colour, so the
+     dark palette further down is one list of values, not a second stylesheet. */
+  --tile: #ffffff;
+  --tile-hover: #fbfcff;
+  --field: #ffffff;
+  --ghost-bg: #ffffff;
+  --ghost-hover: #f8fafc;
+  --danger-bg: #ffffff;
+  --danger-border: #fecaca;
+  --panel-soft: #fbfcfe;
+  --chip: #f1f5f9;
+  --row-line: #f1f5f9;
+  --row-hover: #fafbff;
+  --bar-zero: #e2e8f0;
+  --track: #eef2f7;
+  --topbar: #ffffff;
+  --toast-bg: var(--navy);
+  --accent-line: #c7d2fe;
+  --accent-strong: #4338ca;
+  --btn-ink: #ffffff;
+  /* A QR code is dark modules on white and has to stay that way in both
+     themes, so its paper never follows the palette. */
+  --qr-paper: #ffffff;
+  color-scheme: light;
 }
 
 * { box-sizing: border-box; }
@@ -174,7 +198,7 @@ button { font: inherit; }
 
 .role-tile {
   border: 1px solid var(--line);
-  background: #fff;
+  background: var(--tile);
   border-radius: 12px;
   padding: 11px 6px;
   cursor: pointer;
@@ -183,7 +207,7 @@ button { font: inherit; }
   transition: border-color .15s, background .15s, transform .15s;
 }
 
-.role-tile:hover { border-color: #c7d2fe; background: #fbfcff; }
+.role-tile:hover { border-color: var(--accent-line); background: var(--tile-hover); }
 .role-tile.selected {
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -208,7 +232,7 @@ button { font: inherit; }
   padding: 11px 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
-  background: #fff;
+  background: var(--field);
   color: var(--ink);
   font-size: 14.5px;
   outline: none;
@@ -229,7 +253,7 @@ button { font: inherit; }
   border-radius: 10px;
   border: 1px solid transparent;
   background: var(--accent);
-  color: #fff;
+  color: var(--btn-ink);
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
@@ -237,12 +261,12 @@ button { font: inherit; }
   transition: background .15s, box-shadow .15s, transform .05s;
 }
 
-.btn:hover { background: #4338ca; }
+.btn:hover { background: var(--accent-strong); }
 .btn:active { transform: translateY(1px); }
 .btn.block { width: 100%; padding: 12px; }
-.btn.ghost { background: #fff; color: var(--ink); border-color: var(--line); }
-.btn.ghost:hover { background: #f8fafc; }
-.btn.danger { background: #fff; color: var(--red); border-color: #fecaca; }
+.btn.ghost { background: var(--ghost-bg); color: var(--ink); border-color: var(--line); }
+.btn.ghost:hover { background: var(--ghost-hover); }
+.btn.danger { background: var(--danger-bg); color: var(--red); border-color: var(--danger-border); }
 .btn.danger:hover { background: var(--red-soft); }
 .btn.small { padding: 6px 10px; font-size: 12.5px; border-radius: 8px; }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
@@ -255,7 +279,7 @@ button { font: inherit; }
   background: var(--red-soft);
   color: var(--red);
   font-size: 13.5px;
-  border: 1px solid #fecaca;
+  border: 1px solid var(--danger-border);
 }
 .form-error.show { display: block; }
 
@@ -264,7 +288,7 @@ button { font: inherit; }
   padding: 14px 16px;
   border: 1px dashed var(--line);
   border-radius: 12px;
-  background: #fbfcfe;
+  background: var(--panel-soft);
   font-size: 12.5px;
   color: var(--muted);
 }
@@ -273,7 +297,7 @@ button { font: inherit; }
   font-family: "Cascadia Mono", Consolas, monospace;
   font-size: 12px;
   color: var(--navy-soft);
-  background: #eef2f7;
+  background: var(--chip);
   padding: 1px 5px;
   border-radius: 5px;
 }
@@ -396,7 +420,7 @@ button { font: inherit; }
 .main { min-width: 0; display: flex; flex-direction: column; }
 
 .topbar {
-  background: #fff;
+  background: var(--topbar);
   border-bottom: 1px solid var(--line);
   padding: 18px 32px;
   display: flex;
@@ -494,17 +518,17 @@ th {
   font-weight: 600;
   padding: 12px 16px;
   border-bottom: 1px solid var(--line);
-  background: #fbfcfe;
+  background: var(--panel-soft);
   white-space: nowrap;
 }
 td {
   padding: 13px 16px;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid var(--row-line);
   font-size: 14px;
   color: var(--body);
   vertical-align: middle;
 }
-tbody tr:hover td { background: #fafbff; }
+tbody tr:hover td { background: var(--row-hover); }
 tbody tr:last-child td { border-bottom: none; }
 td strong { color: var(--ink); font-weight: 600; }
 td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; }
@@ -523,7 +547,7 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
 .badge.amber { background: var(--amber-soft); color: var(--amber); }
 .badge.red { background: var(--red-soft); color: var(--red); }
 .badge.blue { background: var(--blue-soft); color: var(--blue); }
-.badge.grey { background: #f1f5f9; color: var(--muted); }
+.badge.grey { background: var(--chip); color: var(--muted); }
 .badge.indigo { background: var(--accent-soft); color: var(--accent); }
 
 .toolbar {
@@ -561,7 +585,7 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   min-height: 4px;
   transition: height .4s ease;
 }
-.chart .bar.zero { background: #e2e8f0; }
+.chart .bar.zero { background: var(--bar-zero); }
 .chart .bar-label { font-size: 11.5px; color: var(--muted); }
 .chart .bar-value { font-size: 12px; font-weight: 600; color: var(--ink); }
 
@@ -571,7 +595,7 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   height: 12px;
   border-radius: 999px;
   overflow: hidden;
-  background: #eef2f7;
+  background: var(--track);
 }
 .split-bar .seg.green { background: #22c55e; }
 .split-bar .seg.amber { background: #f59e0b; }
@@ -590,32 +614,49 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   border-radius: 12px;
   padding: 12px 14px;
   cursor: pointer;
-  background: #fff;
+  background: var(--tile);
   transition: border-color .15s, box-shadow .15s;
 }
-.session-item:hover { border-color: #c7d2fe; }
+.session-item:hover { border-color: var(--accent-line); }
 .session-item.active { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12); }
 .session-item .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .session-item .course { font-weight: 600; color: var(--ink); font-size: 14px; }
 .session-item .when { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
 
 .qr-panel { text-align: center; }
+/* A scanner needs dark modules on a light field with a quiet zone around them.
+   The frame is therefore always a white sheet with its own padding, in either
+   theme, and nothing is allowed to tint, fade or invert the code inside it. */
 .qr-frame {
   display: inline-block;
-  padding: 14px;
+  padding: 16px;
   border-radius: 16px;
-  background: #fff;
+  background: var(--qr-paper);
   border: 1px solid var(--line);
   box-shadow: 0 12px 40px -24px rgba(15, 23, 42, 0.5);
+  color-scheme: light;
+  forced-color-adjust: none;
+  filter: none;
+  opacity: 1;
+  mix-blend-mode: normal;
+  isolation: isolate;
 }
-.qr-frame svg { display: block; width: 224px; height: 224px; }
+.qr-frame svg {
+  display: block;
+  width: 224px;
+  height: 224px;
+  filter: none;
+  opacity: 1;
+  mix-blend-mode: normal;
+  forced-color-adjust: none;
+}
 .qr-meta { margin-top: 14px; font-size: 13px; color: var(--muted); }
 .qr-token {
   display: inline-block;
   margin-top: 8px;
   font-family: "Cascadia Mono", Consolas, monospace;
   font-size: 12px;
-  background: #f1f5f9;
+  background: var(--chip);
   color: var(--navy-soft);
   padding: 4px 8px;
   border-radius: 7px;
@@ -683,7 +724,7 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   z-index: 50;
 }
 .modal {
-  background: #fff;
+  background: var(--card);
   border-radius: 16px;
   width: 100%;
   max-width: 520px;
@@ -702,12 +743,13 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
 /* Toast */
 #toast-root { position: fixed; right: 24px; bottom: 24px; display: grid; gap: 10px; z-index: 80; }
 .toast {
-  background: var(--navy);
+  background: var(--toast-bg);
   color: #fff;
   padding: 12px 16px;
   border-radius: 11px;
   font-size: 13.5px;
   box-shadow: 0 18px 40px -18px rgba(15, 23, 42, 0.7);
+  border: 1px solid transparent;
   animation: toast-in .18s ease;
   max-width: 340px;
 }
@@ -721,7 +763,7 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
 .trace-table code, .api-table code {
   font-family: "Cascadia Mono", Consolas, monospace;
   font-size: 12px;
-  background: #f1f5f9;
+  background: var(--chip);
   padding: 2px 6px;
   border-radius: 6px;
   color: var(--navy-soft);
@@ -751,7 +793,7 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   border: 1px solid var(--line);
   border-radius: 12px;
   padding: 14px 16px;
-  background: #fbfcfe;
+  background: var(--panel-soft);
 }
 .arch .node .kicker {
   font-size: 10.5px;
@@ -785,3 +827,83 @@ td .sub { display: block; font-size: 12px; color: var(--muted); margin-top: 2px;
   .form-grid { grid-template-columns: 1fr; }
 }
 
+
+
+/* ------------------------------------------------------------------ */
+/* Dark theme                                                         */
+/* The palette lives in one place: everything above reads these        */
+/* tokens, so a theme change moves the whole interface together.       */
+/* index.html sets data-theme from the system preference, and the      */
+/* toggle in the top bar overrides it.                                 */
+/* ------------------------------------------------------------------ */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --navy: #0b1220;
+  --navy-soft: #dbe4f3;
+  --ink: #e9eefb;
+  --body: #c2ccdc;
+  --muted: #93a3ba;
+  --line: #26354d;
+  --bg: #0b1220;
+  --card: #131e31;
+  --accent: #a5b4fc;
+  --accent-soft: rgba(99, 102, 241, 0.20);
+  --accent-strong: #c7d2fe;
+  --accent-line: #4c5a8a;
+  --btn-ink: #0b1220;
+  --green: #4ade80;
+  --green-soft: rgba(34, 197, 94, 0.18);
+  --amber: #fbbf24;
+  --amber-soft: rgba(245, 158, 11, 0.18);
+  --red: #fca5a5;
+  --red-soft: rgba(239, 68, 68, 0.18);
+  --blue: #93c5fd;
+  --blue-soft: rgba(59, 130, 246, 0.18);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.55), 0 10px 30px -18px rgba(0, 0, 0, 0.75);
+  --tile: #16223a;
+  --tile-hover: #1c2b46;
+  --field: #0f1a2c;
+  --ghost-bg: #16223a;
+  --ghost-hover: #1c2b46;
+  --danger-bg: #16223a;
+  --danger-border: rgba(252, 165, 165, 0.35);
+  --panel-soft: #16223a;
+  --chip: #1b2a45;
+  --row-line: #1e2c44;
+  --row-hover: #16223a;
+  --bar-zero: #26354d;
+  --track: #1b2a45;
+  --topbar: #101a2c;
+  --toast-bg: #1b2a45;
+  --qr-paper: #ffffff;
+}
+
+/* The modal sits on a darker scrim in the dark theme so the sheet still reads
+   as the thing in front. */
+:root[data-theme="dark"] .modal-backdrop { background: rgba(2, 6, 18, 0.66); }
+:root[data-theme="dark"] .toast { border-color: var(--line); }
+:root[data-theme="dark"] .stat .accent { opacity: .55; }
+:root[data-theme="dark"] .qr-frame { box-shadow: 0 12px 40px -24px rgba(0, 0, 0, 0.85); }
+
+/* Theme toggle in the top bar: a moon in the light theme, a sun in the dark
+   one, so the icon says what you get if you press it. */
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--ghost-bg);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.theme-toggle:hover { background: var(--ghost-hover); }
+.theme-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.theme-toggle svg { display: block; }
+.theme-toggle .icon-sun { display: none; }
+:root[data-theme="dark"] .theme-toggle .icon-sun { display: block; }
+:root[data-theme="dark"] .theme-toggle .icon-moon { display: none; }
