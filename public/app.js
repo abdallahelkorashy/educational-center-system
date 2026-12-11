@@ -1274,7 +1274,10 @@ async function renderSecretaryPayments() {
       <div class="card-body tight">${paymentsRecordsTable(payments, false)}</div>
     </div>`;
 
-  bindPaymentButtons(status.students, { canApprove: false, canReject: false, canAccept: true });
+  // Refusing a course request is the secretary's decision, so her screen has to
+  // wire up the Refuse button the card renders. Leaving canReject false here
+  // drew the button and left it doing nothing.
+  bindPaymentButtons(status.students, { canApprove: false, canReject: true, canAccept: true });
 }
 
 async function renderManagerPayments() {
@@ -1744,6 +1747,49 @@ async function renderTraceability() {
 }
 
 // ---------------------------------------------------------------------------
+// Theme
+// The stylesheet holds one palette per theme; this only decides which one is on.
+// index.html sets data-theme before the first paint, so this keeps that choice
+// in step with the toggle and with the system preference.
+// ---------------------------------------------------------------------------
+const THEME_KEY = 'ecs.theme';
+
+function systemTheme() {
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
+  const toggle = $('#theme-toggle');
+  if (toggle) {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    toggle.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+    toggle.title = `Switch to the ${next} theme`;
+    toggle.setAttribute('aria-label', `Switch to the ${next} theme`);
+  }
+}
+
+function initTheme() {
+  const stored = localStorage.getItem(THEME_KEY);
+  applyTheme(stored === 'light' || stored === 'dark' ? stored : systemTheme());
+  // Follow the system while the person has not chosen a theme themselves.
+  if (window.matchMedia) {
+    const query = window.matchMedia('(prefers-color-scheme: dark)');
+    const follow = () => { if (!localStorage.getItem(THEME_KEY)) applyTheme(systemTheme()); };
+    if (query.addEventListener) query.addEventListener('change', follow);
+    else if (query.addListener) query.addListener(follow);
+  }
+  const toggle = $('#theme-toggle');
+  if (toggle) {
+    toggle.addEventListener('click', () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      localStorage.setItem(THEME_KEY, next);
+      applyTheme(next);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 $$('#role-grid .role-tile').forEach((tile) => {
@@ -1768,6 +1814,7 @@ $('#logout-btn').addEventListener('click', () => signOut());
 window.addEventListener('hashchange', () => { if (state.user) renderRoute(); });
 
 $('#today-label').textContent = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+initTheme();
 
 (async function boot() {
   const restored = await restoreSession();
