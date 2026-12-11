@@ -23,9 +23,9 @@ const DEMO = {
 };
 
 const NAV_BY_ROLE = {
-  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/finance', '#/staff', '#/traceability'],
-  secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
-  teacher: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/traceability'],
+  manager: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/finance', '#/reports', '#/staff', '#/traceability'],
+  secretary: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/reports', '#/traceability'],
+  teacher: ['#/dashboard', '#/students', '#/attendance', '#/payments', '#/reports', '#/traceability'],
   student: ['#/student', '#/courses'],
 };
 
@@ -259,6 +259,7 @@ const PAGES = {
   '#/students': { title: 'Students', subtitle: 'Everyone registered, with their parent contacts and fee position.', render: renderStudents },
   '#/attendance': { title: 'Attendance & QR', subtitle: 'Open a session, show its QR code, watch the class check in.', render: renderAttendance },
   '#/payments': { title: 'Payments', subtitle: 'Who paid, who did not, and the manager\'s approval.', render: renderPayments },
+  '#/reports': { title: 'Reports', subtitle: 'Attendance and money between two dates, and the monthly sheet a parent gets.', render: renderReports },
   '#/finance': { title: 'Expenses & profit', subtitle: 'What the centre earned, what it cost to run, and what is left.', render: renderFinance },
   '#/staff': { title: 'Staff & accounts', subtitle: 'Every login at the centre: who they are, what they may do, and whether they can still sign in.', render: renderStaff },
   '#/traceability': { title: 'Traceability', subtitle: 'Every requirement, the endpoint behind it, and the screen it appears on.', render: renderTraceability },
@@ -1620,6 +1621,160 @@ async function renderStudentCourses() {
       });
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// A date range decides what counts. The manager and the secretary see the whole
+// centre; a teacher sees their own courses, and the server enforces that, not
+// the screen. Print and CSV both come from what the screen already has.
+// ---------------------------------------------------------------------------
+async function renderReports() {
+  const today = new Date().toISOString().slice(0, 10);
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const { courses } = await api('/api/courses');
+  const range = { from: monthStart, to: today, courseId: '' };
+
+  const load = async () => {
+    const query = new URLSearchParams({ from: range.from, to: range.to });
+    if (range.courseId) query.set('courseId', range.courseId);
+    const data = await api(`/api/reports?${query.toString()}`);
+    state.report = data;
+    const t = data.totals;
+    $('#report-body').innerHTML = `
+      <div class="grid cols-4">
+        ${statCard({ label: 'Sessions', value: t.sessions, foot: `${esc(data.from)} to ${esc(data.to)}` })}
+        ${statCard({ label: 'Attendance', value: `${t.rate}%`, foot: `${t.present} check-ins of ${t.expected}`, tone: t.rate >= 75 ? 'green' : 'amber' })}
+        ${statCard({ label: 'Collected', value: money(t.collectedEGP), unit: 'EGP', foot: 'Approved payments in the range', tone: 'green' })}
+        ${statCard({ label: 'Students', value: t.students, foot: data.scope === 'my-courses' ? 'My courses only' : 'Whole centre' })}
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head">
+          <div><h2>Per student</h2><p>Attendance in the range, and what was paid.</p></div>
+          <span class="badge grey">${data.students.length} rows</span>
+        </div>
+        <div class="card-body tight">
+          <table>
+            <thead><tr><th>Student</th><th>Sessions</th><th>Present</th><th>Absent</th><th>Rate</th><th>Collected</th>${state.user.role === 'teacher' ? '' : '<th>Still due</th>'}</tr></thead>
+            <tbody>
+              ${data.students.length ? data.students.map((row) => `
+                <tr>
+                  <td><strong>${esc(row.name)}</strong><span class="sub">${esc(row.code)} &middot; ${esc(row.grade)}</span></td>
+                  <td>${row.sessions}</td>
+                  <td>${row.present}</td>
+                  <td>${row.absent}</td>
+                  <td><span class="badge ${row.rate >= 75 ? 'green' : row.rate >= 50 ? 'amber' : 'red'}">${row.rate}%</span></td>
+                  <td>${fmtEGP(row.collectedEGP)}</td>
+                  ${state.user.role === 'teacher' ? '' : `<td>${fmtEGP(row.outstandingEGP)}</td>`}
+                </tr>`).join('') : '<tr><td colspan="7" class="empty">Nothing in this range.</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><div><h2>Per course</h2><p>The same range, course by course.</p></div></div>
+        <div class="card-body tight">
+          <table>
+            <thead><tr><th>Course</th><th>Teacher</th><th>Sessions</th><th>Present</th><th>Rate</th><th>Collected</th></tr></thead>
+            <tbody>
+              ${data.byCourse.map((row) => `
+                <tr>
+                  <td><strong>${esc(row.name)}</strong></td>
+                  <td>${esc(row.teacherName)}</td>
+                  <td>${row.sessions}</td>
+                  <td>${row.present} / ${row.expected}</td>
+                  <td><span class="badge ${row.rate >= 75 ? 'green' : 'amber'}">${row.rate}%</span></td>
+                  <td>${fmtEGP(row.collectedEGP)}</td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+  };
+
+  $('#view').innerHTML = `
+    <div class="toolbar">
+      <div class="field" style="margin:0"><label>From</label><input class="input" type="date" id="report-from" value="${monthStart}"></div>
+      <div class="field" style="margin:0"><label>To</label><input class="input" type="date" id="report-to" value="${today}"></div>
+      <div class="field" style="margin:0"><label>Course</label>
+        <select class="input" id="report-course">
+          <option value="">All courses</option>
+          ${courses.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="spacer"></div>
+      <button class="btn" id="report-run">Run report</button>
+      <button class="btn ghost" id="report-print">Print</button>
+      <button class="btn ghost" id="report-csv">Export CSV</button>
+    </div>
+    <div id="report-body"></div>
+    ${state.user.role === 'teacher' ? '' : `
+    <div class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div><h2>Monthly report for a parent</h2><p>Attendance, absences and the fee position for one student, in a form you can read over the phone or send.</p></div>
+      </div>
+      <div class="card-body">
+        <div class="toolbar" style="margin:0">
+          <div class="field" style="margin:0"><label>Student</label><select class="input" id="parent-student"></select></div>
+          <div class="field" style="margin:0"><label>Month</label><input class="input" type="month" id="parent-month" value="${today.slice(0, 7)}"></div>
+          <div class="spacer"></div>
+          <button class="btn" id="parent-open">Open report</button>
+        </div>
+      </div>
+    </div>`}`;
+
+  $('#report-run').addEventListener('click', async () => {
+    range.from = $('#report-from').value;
+    range.to = $('#report-to').value;
+    range.courseId = $('#report-course').value;
+    try { await load(); } catch (error) { toast(error.message, 'error'); }
+  });
+  $('#report-print').addEventListener('click', () => window.print());
+  $('#report-csv').addEventListener('click', () => {
+    const data = state.report;
+    if (!data) return;
+    const rows = [['Code', 'Name', 'Grade', 'Sessions', 'Present', 'Absent', 'Rate %', 'Collected EGP', 'Still due EGP']];
+    for (const row of data.students) rows.push([row.code, row.name, row.grade, row.sessions, row.present, row.absent, row.rate, row.collectedEGP, row.outstandingEGP]);
+    const csv = rows.map((line) => line.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `report-${data.from}-to-${data.to}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+    toast('CSV downloaded.', 'success');
+  });
+
+  await load();
+
+  const picker = $('#parent-student');
+  if (picker) {
+    const { students } = await api('/api/students');
+    picker.innerHTML = students.map((s) => `<option value="${s.id}">${esc(s.name)} — ${esc(s.code)}</option>`).join('');
+    $('#parent-open').addEventListener('click', async () => {
+      try {
+        const report = await api(`/api/reports/parent/${picker.value}?month=${$('#parent-month').value}`);
+        openModal({
+          title: `Monthly report: ${report.student.name}`,
+          subtitle: `${report.student.parentName} - ${report.student.parentPhone}`,
+          submitLabel: 'Close',
+          body: `
+            <div class="fee-strip">
+              <div class="cell"><div class="k">Sessions</div><div class="v">${report.attendance.sessions}</div></div>
+              <div class="cell"><div class="k">Attended</div><div class="v">${report.attendance.present}</div></div>
+              <div class="cell"><div class="k">Absent</div><div class="v">${report.attendance.absent}</div></div>
+              <div class="cell"><div class="k">Rate</div><div class="v">${report.attendance.rate}%</div></div>
+            </div>
+            <pre class="report-text">${esc(report.text)}</pre>`,
+          onSubmit: async () => {},
+        });
+      } catch (error) {
+        toast(error.message, 'error');
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
