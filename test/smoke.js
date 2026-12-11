@@ -56,6 +56,15 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const pending = payList.payments.find((p) => p.status === 'pending');
   const teaApprove = await call(`/api/payments/${pending.id}/approve`, { method: 'POST', token: tea.token });
   check('teacher cannot approve -> 403', teaApprove.status === 403);
+  const teaPayList = await call('/api/payments', { token: tea.token });
+  check('teacher cannot list the students\' payments -> 403', teaPayList.status === 403, String(teaPayList.status));
+  const teaPayStatus = await call('/api/payments/status', { token: tea.token });
+  check('teacher cannot read who still owes -> 403', teaPayStatus.status === 403, String(teaPayStatus.status));
+  const teaStudents = (await call('/api/students', { token: tea.token })).json.students;
+  check('a teacher sees only the students of their own courses', teaStudents.length === 11 &&
+    teaStudents.every((s) => s.courses.every((c) => ['CRS-0001', 'CRS-0003'].includes(c.id))), String(teaStudents.length));
+  check('a teacher sees no fees and no parent numbers',
+    teaStudents.every((s) => s.feeEGP === null && s.outstandingEGP === null && s.parentPhone === ''));
   const secApprove = await call(`/api/payments/${pending.id}/approve`, { method: 'POST', token: sec.token });
   check('secretary cannot approve -> 403', secApprove.status === 403);
   const mgrApprove = await call(`/api/payments/${pending.id}/approve`, { method: 'POST', token: mgr.token });
@@ -124,9 +133,9 @@ async function call(path, { method = 'GET', token, body } = {}) {
   console.log('\nMoney by role');
   const teaSummary = (await call('/api/payments/summary', { token: tea.token })).json;
   check('teacher summary is scoped to their own courses', teaSummary.scope === 'my-courses' && teaSummary.byCourse.length === 2, JSON.stringify(teaSummary.byCourse.map((c) => c.name)));
-  const teaPayments = (await call('/api/payments', { token: tea.token })).json.payments;
-  const teaCourseIds = new Set(teaSummary.byCourse.map((c) => c.courseId));
-  check('teacher only sees payments of their own courses', teaPayments.length > 0 && teaPayments.every((p) => teaCourseIds.has(p.courseId)));
+  check('the teacher summary leaves the students\' debt out',
+    teaSummary.outstandingEGP === undefined && teaSummary.pendingCount === undefined && teaSummary.pendingEGP === undefined,
+    JSON.stringify(Object.keys(teaSummary)));
   const mgrSummary = (await call('/api/payments/summary', { token: mgr.token })).json;
   check('manager summary covers the whole centre', mgrSummary.scope === 'whole-centre' && mgrSummary.byCourse.length === 3);
   check('centre share + teacher share add up to what was collected', mgrSummary.centerShareEGP + mgrSummary.teacherShareEGP === mgrSummary.collectedEGP, JSON.stringify(mgrSummary));
@@ -149,27 +158,57 @@ async function call(path, { method = 'GET', token, body } = {}) {
   const askTwice = await call('/api/student/enrollments', { method: 'POST', token: stu.token, body: { courseId: 'CRS-0002' } });
   check('asking twice -> 409', askTwice.status === 409);
   const requests = (await call('/api/enrollments', { token: sec.token })).json.enrollments;
-  check('the secretary sees the request waiting', requests.some((r) => r.id === ask.json.enrollment.id));
+  const waiting = requests.find((r) => r.id === ask.json.enrollment.id);
+  check('the secretary sees the request with the seats in that room',
+    !!waiting && waiting.capacity === 16 && waiting.seatsLeft === 13, JSON.stringify(waiting));
   const dashBefore = (await call('/api/student/dashboard', { token: stu.token })).json;
   check('student dashboard keeps the requested course separate', dashBefore.courses.length === 1 && dashBefore.requested.length === 1);
   const payForCourse = await call('/api/payments', { method: 'POST', token: sec.token, body: { studentId: 'STU-0001', courseId: 'CRS-0002', amountEGP: 700, purpose: 'subscription' } });
   check('secretary records the fee for the requested course -> 201', payForCourse.status === 201, JSON.stringify(payForCourse.json));
-  const activate = await call(`/api/payments/${payForCourse.json.payment.id}/approve`, { method: 'POST', token: mgr.token });
-  check('manager approves it -> 200', activate.status === 200);
+  const mgrAccept = await call(`/api/enrollments/${ask.json.enrollment.id}/approve`, { method: 'POST', token: mgr.token });
+  check('the manager cannot accept a course request -> 403', mgrAccept.status === 403, String(mgrAccept.status));
+  const stillOne = (await call('/api/student/dashboard', { token: stu.token })).json;
+  check('a refused acceptance enrols nobody', stillOne.courses.length === 1);
+  const approveMoney = await call(`/api/payments/${payForCourse.json.payment.id}/approve`, { method: 'POST', token: mgr.token });
+  check('the manager approves the fee -> 200', approveMoney.status === 200);
+  const stillTwo = (await call('/api/student/dashboard', { token: stu.token })).json;
+  check('approving the fee does not enrol the student by itself', stillTwo.courses.length === 1, JSON.stringify(stillTwo.courses.map((c) => c.name)));
+  const accept = await call(`/api/enrollments/${ask.json.enrollment.id}/approve`, { method: 'POST', token: sec.token });
+  check('the secretary accepts the request -> 200 active', accept.status === 200 && accept.json.enrollment.status === 'active', JSON.stringify(accept.json));
   const dashAfter = (await call('/api/student/dashboard', { token: stu.token })).json;
-  check('the approval enrols the student in the second course', dashAfter.courses.length === 2 && dashAfter.requested.length === 0, JSON.stringify(dashAfter.courses.map((c) => c.name)));
+  check('accepting the request enrols the student in the second course', dashAfter.courses.length === 2 && dashAfter.requested.length === 0, JSON.stringify(dashAfter.courses.map((c) => c.name)));
   check('the monthly fee is the sum of both courses', dashAfter.fee.feeEGP === 1300, JSON.stringify(dashAfter.fee));
+
+  // A full room: Room 12 is seeded with 3 of its 3 seats taken.
   const otherAsk = await call('/api/student/enrollments', { method: 'POST', token: stu.token, body: { courseId: 'CRS-0003' } });
-  const reject = await call(`/api/enrollments/${otherAsk.json.enrollment.id}/reject`, { method: 'POST', token: mgr.token });
-  check('manager can refuse a request -> 200', reject.status === 200 && reject.json.enrollment.status === 'rejected');
+  check('asking for the full course -> 201 pending', otherAsk.status === 201, String(otherAsk.status));
+  const fullRow = (await call('/api/enrollments', { token: sec.token })).json.enrollments.find((r) => r.id === otherAsk.json.enrollment.id);
+  check('the request shows Room 12 full (3 of 3)', !!fullRow && fullRow.full === true && fullRow.capacity === 3 && fullRow.enrolled === 3, JSON.stringify(fullRow));
+  const overFull = await call(`/api/enrollments/${otherAsk.json.enrollment.id}/approve`, { method: 'POST', token: sec.token });
+  check('accepting into a full room -> 409', overFull.status === 409, String(overFull.status));
+  const forced = await call(`/api/enrollments/${otherAsk.json.enrollment.id}/approve`, { method: 'POST', token: sec.token, body: { force: true } });
+  check('the secretary can accept anyway -> 200', forced.status === 200 && forced.json.enrollment.status === 'active', JSON.stringify(forced.json));
+
+  // A refused request: the money cannot buy the seat behind her back.
+  const stu2 = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: 's1002@student.center.test', password: 'student123' } })).json;
+  const ask2 = await call('/api/student/enrollments', { method: 'POST', token: stu2.token, body: { courseId: 'CRS-0002' } });
+  check('a second student asks for a course -> 201', ask2.status === 201, String(ask2.status));
+  const fee2 = await call('/api/payments', { method: 'POST', token: sec.token, body: { studentId: 'STU-0002', courseId: 'CRS-0002', amountEGP: 700, purpose: 'subscription' } });
+  const reject = await call(`/api/enrollments/${ask2.json.enrollment.id}/reject`, { method: 'POST', token: sec.token });
+  check('the secretary refuses a request -> 200', reject.status === 200 && reject.json.enrollment.status === 'rejected', JSON.stringify(reject.json));
+  const mgrReject = await call(`/api/enrollments/${ask2.json.enrollment.id}/reject`, { method: 'POST', token: mgr.token });
+  check('the manager cannot refuse a request either -> 409 already refused', mgrReject.status === 409 || mgrReject.status === 403, String(mgrReject.status));
+  const approveRefused = await call(`/api/payments/${fee2.json.payment.id}/approve`, { method: 'POST', token: mgr.token });
+  check('a fee for a refused course cannot be approved -> 409', approveRefused.status === 409, String(approveRefused.status));
 
   console.log('\nDashboard and metadata');
   const dash = (await call('/api/dashboard', { token: mgr.token })).json;
   check('manager dashboard has cards + trend', dash.cards.students === 14 && dash.trend.length === 7);
   const teacherDash = (await call('/api/dashboard', { token: tea.token })).json;
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
+  check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 33 requirements and a route table', meta.requirements.length === 33 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 36 requirements and a route table', meta.requirements.length === 36 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -180,4 +219,5 @@ async function call(path, { method = 'GET', token, body } = {}) {
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
 })();
+
 
