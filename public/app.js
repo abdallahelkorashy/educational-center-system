@@ -1543,9 +1543,14 @@ async function renderStudentDashboard() {
                 : '<tr><td colspan="5" class="empty">No payment has been recorded for you yet.</td></tr>'}
             </tbody>
           </table>
+          <div class="qr-actions" style="margin-top:14px">
+            ${fee.outstandingEGP > 0
+              ? '<button class="btn" id="pay-fee">Pay fees</button>'
+              : '<span class="muted small">Nothing to pay this month.</span>'}
+          </div>
           <div class="note-line">
-            Payments are recorded by the secretary at the front desk and count once the manager approves
-            them. Paying online is not part of this demo.
+            The money is taken at the front desk and counts once the manager approves it. Paying here sends
+            the request and the method, so the desk knows what to expect.
           </div>
         </div>
       </div>
@@ -1608,6 +1613,40 @@ async function renderStudentDashboard() {
 
   const browse = $('#browse-courses');
   if (browse) browse.addEventListener('click', () => { location.hash = '#/courses'; });
+
+  const pay = $('#pay-fee');
+  if (pay) {
+    pay.addEventListener('click', () => openModal({
+      title: 'Pay this month fee',
+      subtitle: `${fmtEGP(fee.outstandingEGP)} is still due for ${data.month}.`,
+      submitLabel: 'Send the payment request',
+      body: `
+        <div class="form-grid">
+          <div class="field"><label>Course</label>
+            <select class="input" name="courseId">
+              ${data.courses.map((course) => `<option value="${course.id}">${esc(course.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field"><label>Amount (EGP)</label><input class="input" name="amountEGP" type="number" min="1" value="${fee.outstandingEGP}" required></div>
+          <div class="field full"><label>How will you pay?</label>
+            <select class="input" name="method">
+              <option value="cash">Cash at the front desk</option>
+              <option value="card">Card at the front desk</option>
+              <option value="transfer">Bank transfer</option>
+            </select>
+          </div>
+        </div>
+        <div class="note-line">The request goes to the desk with the method you pick. The secretary takes the
+        money and the manager approves it, so the payment shows as waiting until then.</div>`,
+      onSubmit: async (form) => {
+        const body = Object.fromEntries(form.entries());
+        body.amountEGP = Number(body.amountEGP);
+        await api('/api/student/payments', { method: 'POST', body });
+        toast('Payment request sent to the front desk.', 'success');
+        await renderStudentDashboard();
+      },
+    }));
+  }
 }
 
 // ---------------------------------------------------------------------------
