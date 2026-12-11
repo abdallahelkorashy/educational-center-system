@@ -1,4 +1,6 @@
 // Smoke test for the API. Run with the server already listening on :3000.
+const fs = require('fs');
+const path = require('path');
 const B = 'http://localhost:3000';
 let pass = 0, fail = 0;
 function check(name, cond, extra = '') {
@@ -200,6 +202,77 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('the manager cannot refuse a request either -> 409 already refused', mgrReject.status === 409 || mgrReject.status === 403, String(mgrReject.status));
   const approveRefused = await call(`/api/payments/${fee2.json.payment.id}/approve`, { method: 'POST', token: mgr.token });
   check('a fee for a refused course cannot be approved -> 409', approveRefused.status === 409, String(approveRefused.status));
+
+  // Refusing a request that is still waiting: the secretary's own path through
+  // the screen, the two roles that must not decide it, and the row leaving the
+  // pending list she works from.
+  const stu3 = (await call('/api/auth/login', { method: 'POST', body: { role: 'student', email: 's1003@student.center.test', password: 'student123' } })).json;
+  const ask3 = await call('/api/student/enrollments', { method: 'POST', token: stu3.token, body: { courseId: 'CRS-0002' } });
+  check('a third student asks for a course -> 201 pending', ask3.status === 201 && ask3.json.enrollment.status === 'pending', JSON.stringify(ask3.json));
+  const pendingBefore = (await call('/api/enrollments', { token: sec.token })).json.enrollments;
+  check('the waiting request is on the secretary\'s pending list', pendingBefore.some((r) => r.id === ask3.json.enrollment.id));
+  const teaReject = await call(`/api/enrollments/${ask3.json.enrollment.id}/reject`, { method: 'POST', token: tea.token });
+  check('a teacher cannot refuse a waiting request -> 403', teaReject.status === 403, String(teaReject.status));
+  const mgrRejectPending = await call(`/api/enrollments/${ask3.json.enrollment.id}/reject`, { method: 'POST', token: mgr.token });
+  check('the manager cannot refuse a waiting request -> 403', mgrRejectPending.status === 403, String(mgrRejectPending.status));
+  const anonReject = await call(`/api/enrollments/${ask3.json.enrollment.id}/reject`, { method: 'POST' });
+  check('refusing without a token -> 401', anonReject.status === 401, String(anonReject.status));
+  const secReject = await call(`/api/enrollments/${ask3.json.enrollment.id}/reject`, { method: 'POST', token: sec.token });
+  check('the secretary refuses the waiting request -> 200 rejected', secReject.status === 200 && secReject.json.enrollment.status === 'rejected', JSON.stringify(secReject.json));
+  const pendingAfter = (await call('/api/enrollments', { token: sec.token })).json.enrollments;
+  check('the refused request leaves the pending list', !pendingAfter.some((r) => r.id === ask3.json.enrollment.id), JSON.stringify(pendingAfter.map((r) => r.id)));
+  const refusedList = (await call('/api/enrollments?status=rejected', { token: sec.token })).json.enrollments;
+  const refusedRow = refusedList.find((r) => r.id === ask3.json.enrollment.id);
+  check('the refused request is kept, with the secretary as the decider', !!refusedRow && refusedRow.decidedBy === 'Mona Adel', JSON.stringify(refusedRow));
+  const rejectTwice = await call(`/api/enrollments/${ask3.json.enrollment.id}/reject`, { method: 'POST', token: sec.token });
+  check('refusing it a second time -> 409', rejectTwice.status === 409, String(rejectTwice.status));
+  const rejectMissing = await call('/api/enrollments/ENR-9999/reject', { method: 'POST', token: sec.token });
+  check('refusing an unknown request -> 404', rejectMissing.status === 404, String(rejectMissing.status));
+  const dash3 = (await call('/api/student/dashboard', { token: stu3.token })).json;
+  check('a refused request enrols the student in nothing', dash3.requested.length === 0 && dash3.courses.every((c) => c.id !== 'CRS-0002'), JSON.stringify(dash3.courses.map((c) => c.id)));
+
+  // The button on the card is only useful if the secretary's screen wires it up:
+  // the API can be perfect and the screen still dead. There is no DOM harness
+  // here, so read the frontend source and check her screen passes canReject.
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  const secretaryFnAt = appJs.indexOf('async function renderSecretaryPayments()');
+  const managerFnAt = appJs.indexOf('async function renderManagerPayments()');
+  check('the secretary\'s screen is in public/app.js', secretaryFnAt > -1 && managerFnAt > secretaryFnAt);
+  const secretarySrc = appJs.slice(secretaryFnAt, managerFnAt);
+  const bindCall = (secretarySrc.match(/bindPaymentButtons\([^;]*\);/g) || []).join('\n');
+  check('the secretary\'s screen binds the Refuse button (canReject: true)', /canReject:\s*true/.test(bindCall), bindCall);
+  check('the secretary\'s screen binds Accept as well', /canAccept:\s*true/.test(bindCall), bindCall);
+  check('the card still renders a Refuse button per request', /data-reject-request/.test(appJs) && /confirm\('Refuse this course request\?'\)/.test(appJs));
+  const managerSrc = appJs.slice(managerFnAt, appJs.indexOf('async function renderStudentDashboard()'));
+  check('the manager\'s screen does not bind Refuse', !/canReject:\s*true/.test(managerSrc));
+
+  console.log('\nTheme');
+  // The interface follows the system's light or dark preference, and a QR code
+  // has to stay dark modules on a white sheet whatever the theme.
+  const stylesCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'styles.css'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+  const checkinHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'checkin.html'), 'utf8');
+  check('the app has a dark palette', /:root\[data-theme="dark"\]\s*\{/.test(stylesCss));
+  check('the app declares both colour schemes, so the browser does not force one',
+    /color-scheme:\s*light/.test(stylesCss) && /color-scheme:\s*dark/.test(stylesCss));
+  check('no surface is left a fixed light colour', !/background:\s*#fff\b/.test(stylesCss),
+    (stylesCss.match(/background:\s*#fff\b/g) || []).join(', '));
+  check('the QR frame stays a white sheet in both themes',
+    /--qr-paper:\s*#ffffff/.test(stylesCss) && /\.qr-frame\s*\{[^}]*background:\s*var\(--qr-paper\)/.test(stylesCss));
+  check('the QR frame keeps its quiet zone padding', /\.qr-frame\s*\{[^}]*padding:\s*16px/.test(stylesCss));
+  check('nothing filters or fades the QR code',
+    /\.qr-frame svg\s*\{[^}]*filter:\s*none/.test(stylesCss) && /\.qr-frame svg\s*\{[^}]*opacity:\s*1/.test(stylesCss));
+  check('index.html picks the theme before the first paint',
+    /data-theme/.test(indexHtml) && /prefers-color-scheme: dark/.test(indexHtml));
+  check('the top bar carries a theme toggle', /id="theme-toggle"/.test(indexHtml));
+  check('the check-in page follows the system theme too', /prefers-color-scheme: dark/.test(checkinHtml));
+  const qrLib = require('../lib/qr');
+  const sample = qrLib.toSvg('https://center.test/checkin.html?t=abc123', { scale: 8, quietZone: 4 });
+  const viewBox = /viewBox="0 0 (\d+) (\d+)"/.exec(sample.svg);
+  check('the QR is dark modules on a white field',
+    /fill="#ffffff"/.test(sample.svg) && /fill="#0f172a"/.test(sample.svg));
+  check('the QR carries its four-module quiet zone', !!viewBox && Number(viewBox[1]) === sample.size + 8,
+    viewBox ? `${viewBox[1]} modules wide for a ${sample.size} code` : 'no viewBox');
 
   console.log('\nDashboard and metadata');
   const dash = (await call('/api/dashboard', { token: mgr.token })).json;
