@@ -314,7 +314,7 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('teacher dashboard is scoped to their courses', teacherDash.byCourse.length === 2, JSON.stringify(teacherDash.byCourse.map((c) => c.name)));
   check('teacher dashboard carries no student debt', teacherDash.cards.outstandingEGP === undefined && teacherDash.cards.unpaidStudents === undefined);
   const meta = (await call('/api/meta/traceability')).json;
-  check('traceability: 41 requirements and a route table', meta.requirements.length === 41 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
+  check('traceability: 43 requirements and a route table', meta.requirements.length === 43 && meta.routes.length > 20, `${meta.requirements.length}/${meta.routes.length}`);
   const backups = (await call('/api/meta/backups', { token: mgr.token })).json;
   check('backup file exists', backups.backups.length >= 1);
   const notFound = await call('/api/nope');
@@ -450,6 +450,40 @@ async function call(path, { method = 'GET', token, body } = {}) {
   check('the manager dashboard carries the profit', typeof mgrDash2.cards.profitEGP === 'number' && mgrDash2.cards.profitEGP === mgrDash2.cards.collectedEGP - mgrDash2.cards.expensesEGP, JSON.stringify(mgrDash2.cards));
   const secDash2 = (await call('/api/dashboard', { token: sec.token })).json;
   check('the secretary dashboard does not', secDash2.cards.profitEGP === undefined && secDash2.cards.expensesEGP === undefined, JSON.stringify(secDash2.cards));
+
+  console.log('\nReports');
+  const month = (await call('/api/dashboard', { token: mgr.token })).json.month;
+  const report = await call(`/api/reports?from=${month}-01&to=2030-01-01`, { token: mgr.token });
+  check('the manager gets a report over a date range -> 200', report.status === 200 && report.json.totals.sessions > 0, JSON.stringify(report.json && report.json.totals));
+  check('the report adds up: present + absent equals the sessions of each student',
+    report.json.students.every((row) => row.present + row.absent === row.sessions));
+  check('the report totals match the rows',
+    report.json.totals.present === report.json.students.reduce((sum, row) => sum + row.present, 0),
+    `${report.json.totals.present}`);
+  const secReport = await call('/api/reports', { token: sec.token });
+  check('the secretary gets a report too -> 200', secReport.status === 200 && secReport.json.scope === 'whole-centre');
+  const teaReport = await call('/api/reports?from=2000-01-01&to=2030-01-01', { token: tea.token });
+  check('the teacher report is scoped to their own courses',
+    teaReport.status === 200 && teaReport.json.scope === 'my-courses' &&
+    teaReport.json.byCourse.every((row) => ['CRS-0001', 'CRS-0003'].includes(row.courseId)),
+    JSON.stringify(teaReport.json && teaReport.json.byCourse.map((r) => r.courseId)));
+  const badRange = await call('/api/reports?from=2026-12-31&to=2026-12-01', { token: mgr.token });
+  check('a backwards range -> 400', badRange.status === 400, String(badRange.status));
+  const junkRange = await call('/api/reports?from=yesterday', { token: mgr.token });
+  check('a range that is not a date -> 400', junkRange.status === 400, String(junkRange.status));
+  const stuReport = await call('/api/reports', { token: stu.token });
+  check('a student cannot run staff reports -> 403', stuReport.status === 403, String(stuReport.status));
+
+  const parentReport = await call(`/api/reports/parent/STU-0001?month=${month}`, { token: sec.token });
+  check('the secretary opens a monthly parent report -> 200', parentReport.status === 200 && parentReport.json.student.code === 'S-1001', String(parentReport.status));
+  check('the parent report carries the attendance and the fee position',
+    typeof parentReport.json.attendance.rate === 'number' && typeof parentReport.json.fee.outstandingEGP === 'number',
+    JSON.stringify(parentReport.json && parentReport.json.fee));
+  check('the parent report has text ready to send', typeof parentReport.json.text === 'string' && parentReport.json.text.includes('S-1001'), (parentReport.json && parentReport.json.text || '').slice(0, 60));
+  const teaParent = await call(`/api/reports/parent/STU-0001?month=${month}`, { token: tea.token });
+  check('a teacher cannot open a parent report -> 403', teaParent.status === 403, String(teaParent.status));
+  const missingParent = await call(`/api/reports/parent/STU-9999?month=${month}`, { token: mgr.token });
+  check('an unknown student -> 404', missingParent.status === 404, String(missingParent.status));
 
   console.log(`\n${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
